@@ -70,11 +70,20 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x ./gradlew
 
+      - name: Determine CI build number
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            echo "gradle_prop=-PciBuildNumber=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "gradle_prop=" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Run Android unit tests
-        run: ./gradlew testDebugUnitTest --no-daemon
+        run: ./gradlew testDebugUnitTest ${{ steps.version.outputs.gradle_prop }} --no-daemon
 
       - name: Build APKs and AARs
-        run: ./gradlew assembleDebug assembleRelease :Bcore:assembleDebug :Bcore:assembleRelease :black-reflection:assemble :compiler:assemble --no-daemon
+        run: ./gradlew assembleDebug assembleRelease :Bcore:assembleDebug :Bcore:assembleRelease :black-reflection:assemble :compiler:assemble ${{ steps.version.outputs.gradle_prop }} --no-daemon
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

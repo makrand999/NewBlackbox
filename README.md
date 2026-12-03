@@ -61,9 +61,12 @@ Install BlackBox 4.0.1 or later once to enable updates. BlackBox checks the Ngin
 On first use, allow BlackBox to install apps from this source in Android Settings, then confirm the
 update in Android’s installer. **Settings → Check for BlackBox updates** runs a check on demand.
 
-To publish an update, increment both `versionCode` and the numeric `versionName` in
-`build.gradle`. Sign with the same key as the installed app and publish the versioned universal
-APK under `/apks/`. Debug and release builds each look for their own build type.
+To publish an update automatically, push or dispatch a build on `main`. GitHub Actions passes
+`-PciBuildNumber=$GITHUB_RUN_NUMBER` to Gradle so each build gets a strictly increasing
+`versionCode` and `versionName`, and `newblackbox-apk-sync.timer` on the host syncs the universal
+APKs from the latest successful `main` workflow run into `/var/www/apks/`. For manual releases,
+update the base version in `build.gradle` and publish the universal APK signed with the same key.
+Debug and release builds each look for their own build type.
 
 ## Integration
 

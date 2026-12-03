@@ -5,13 +5,23 @@ alias(libs.plugins.android.application) apply false
     alias(libs.plugins.android.library) apply false
 }
 
+def baseMajor = 4
+def baseMinor = 0
+def basePatch = 3
+def ciBuildNumber = project.findProperty("ciBuildNumber")?.toString()?.trim()
+def parsedCiBuild = (ciBuildNumber != null && ciBuildNumber.isInteger()) ? ciBuildNumber.toInteger() : null
+def effectivePatch = (parsedCiBuild != null && parsedCiBuild > 0) ? (basePatch + parsedCiBuild) : basePatch
+def effectiveVersionCode = (parsedCiBuild != null && parsedCiBuild > 0)
+    ? (baseMajor * 10000000 + baseMinor * 100000 + effectivePatch)
+    : 403
+
 ext {
     compileSdkVersion = 35
     targetSdkVersion = 28 
 
     minSdk = 21
-    versionCode = 403
-    versionName = "4.0.3"
+    versionCode = effectiveVersionCode
+    versionName = "${baseMajor}.${baseMinor}.${effectivePatch}".toString()
     xVersion = '1.1.0'
     hiddenApiBypass = '4.3'
 }
