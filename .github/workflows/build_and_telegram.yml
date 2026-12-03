@@ -1,13 +1,44 @@
-name: Build and Send APK to Telegram
+name: CI and Build Pipeline
 
 on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build-and-send:
+  control-plane-test:
+    name: Control Plane Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: control-plane
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: control-plane/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run control-plane tests
+        run: npm test
+
+  build-and-test:
+    name: Android Test and Build
     runs-on: ubuntu-latest
     env:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -26,142 +57,78 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Accept Android SDK licenses
-        run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || yes | $ANDROID_HOME/tools/bin/sdkmanager --licenses || true
+      - name: Accept Android SDK licenses and install NDK
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$ANDROID_HOME/tools/bin/sdkmanager"
+          fi
+          yes | "$SDKMANAGER" --licenses || true
+          "$SDKMANAGER" "ndk;29.0.13846066"
 
       - name: Grant execute permission for gradlew
         run: chmod +x ./gradlew
 
-      - name: Build APKs and AARs
-        run: ./gradlew assembleDebug assembleRelease :Bcore:assembleDebug :Bcore:assembleRelease :black-reflection:assemble :compiler:assemble
+      - name: Run Android unit tests
+        run: ./gradlew testDebugUnitTest --no-daemon
 
-      - name: Find Bcore AAR paths
-        id: aar_paths
+      - name: Build APKs and AARs
+        run: ./gradlew assembleDebug assembleRelease :Bcore:assembleDebug :Bcore:assembleRelease :black-reflection:assemble :compiler:assemble --no-daemon
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: newblackbox-artifacts
+          retention-days: 14
+          path: |
+            app/build/outputs/apk/debug/*.apk
+            app/build/outputs/apk/release/*.apk
+            Bcore/build/outputs/aar/*.aar
+            black-reflection/build/libs/*.jar
+            compiler/build/libs/*.jar
+
+      - name: Publish artifacts to Telegram
+        if: github.event_name != 'pull_request'
         run: |
+          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+            echo "Telegram secrets not configured; skipping Telegram upload."
+            exit 0
+          fi
+
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+
+          send_and_pin() {
+            local FILE_PATH="$1"
+            local CAPTION="$2"
+            if [ -n "$FILE_PATH" ] && [ -f "$FILE_PATH" ]; then
+              local RESPONSE MESSAGE_ID
+              RESPONSE=$(curl -s -F document=@"$FILE_PATH" \
+                -F chat_id="$TELEGRAM_CHAT_ID" \
+                -F caption="$CAPTION" \
+                "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument")
+              MESSAGE_ID=$(echo "$RESPONSE" | jq -r '.result.message_id // empty')
+              if [ -n "$MESSAGE_ID" ]; then
+                curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/pinChatMessage" \
+                  -d chat_id="$TELEGRAM_CHAT_ID" \
+                  -d message_id="$MESSAGE_ID" > /dev/null
+              fi
+            fi
+          }
+
           DEBUG_AAR=$(find ./Bcore/build/outputs/aar -name "*debug.aar" | head -n 1)
           RELEASE_AAR=$(find ./Bcore/build/outputs/aar -name "*release.aar" | head -n 1)
-          echo "debug_aar_path=$DEBUG_AAR" >> $GITHUB_OUTPUT
-          echo "release_aar_path=$RELEASE_AAR" >> $GITHUB_OUTPUT
+          BLACK_REFLECTION_ART=$(find ./black-reflection/build/libs ./black-reflection/build/outputs \( -name "*.jar" -o -name "*.aar" \) 2>/dev/null | head -n 1)
+          COMPILER_ART=$(find ./compiler/build/libs ./compiler/build/outputs \( -name "*.jar" -o -name "*.aar" \) 2>/dev/null | head -n 1)
 
-      - name: Find black-reflection and compiler artifact paths
-        id: additional_artifacts
-        run: |
-          BLACK_REFLECTION_ART=$(find ./black-reflection/build/libs ./black-reflection/build/outputs -name "*.jar" -o -name "*.aar" 2>/dev/null | head -n 1)
-          COMPILER_ART=$(find ./compiler/build/libs ./compiler/build/outputs -name "*.jar" -o -name "*.aar" 2>/dev/null | head -n 1)
-          echo "black_reflection_path=$BLACK_REFLECTION_ART" >> $GITHUB_OUTPUT
-          echo "compiler_path=$COMPILER_ART" >> $GITHUB_OUTPUT
+          send_and_pin "$DEBUG_AAR" "[Bcore DEBUG AAR] $COMMIT_MSG"
+          send_and_pin "$RELEASE_AAR" "[Bcore RELEASE AAR] $COMMIT_MSG"
+          [ -n "$BLACK_REFLECTION_ART" ] && send_and_pin "$BLACK_REFLECTION_ART" "[black-reflection] $(basename "$BLACK_REFLECTION_ART") - $COMMIT_MSG"
+          [ -n "$COMPILER_ART" ] && send_and_pin "$COMPILER_ART" "[compiler] $(basename "$COMPILER_ART") - $COMMIT_MSG"
 
-      - name: Send Bcore Debug AAR to Telegram and Pin
-        run: |
-          COMMIT_MSG=$(git log -1 --pretty=%s)
-          AAR_PATH="${{ steps.aar_paths.outputs.debug_aar_path }}"
-          if [ -n "$AAR_PATH" ] && [ -f "$AAR_PATH" ]; then
-            RESPONSE=$(curl -s -F document=@"$AAR_PATH" \
-                 -F chat_id="$TELEGRAM_CHAT_ID" \
-                 -F caption="[Bcore DEBUG AAR] $COMMIT_MSG" \
-                 https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendDocument)
-            MESSAGE_ID=$(echo $RESPONSE | jq '.result.message_id')
-            if [ "$MESSAGE_ID" != "null" ] && [ -n "$MESSAGE_ID" ]; then
-              curl -s -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/pinChatMessage" \
-                -d chat_id="$TELEGRAM_CHAT_ID" \
-                -d message_id="$MESSAGE_ID"
-            fi
-          else
-            echo "Debug AAR not found at $AAR_PATH"
-          fi
-
-      - name: Send Bcore Release AAR to Telegram and Pin
-        run: |
-          COMMIT_MSG=$(git log -1 --pretty=%s)
-          AAR_PATH="${{ steps.aar_paths.outputs.release_aar_path }}"
-          if [ -n "$AAR_PATH" ] && [ -f "$AAR_PATH" ]; then
-            RESPONSE=$(curl -s -F document=@"$AAR_PATH" \
-                 -F chat_id="$TELEGRAM_CHAT_ID" \
-                 -F caption="[Bcore RELEASE AAR] $COMMIT_MSG" \
-                 https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendDocument)
-            MESSAGE_ID=$(echo $RESPONSE | jq '.result.message_id')
-            if [ "$MESSAGE_ID" != "null" ] && [ -n "$MESSAGE_ID" ]; then
-              curl -s -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/pinChatMessage" \
-                -d chat_id="$TELEGRAM_CHAT_ID" \
-                -d message_id="$MESSAGE_ID"
-            fi
-          else
-            echo "Release AAR not found at $AAR_PATH"
-          fi
-
-      - name: Send black-reflection Artifact to Telegram and Pin
-        run: |
-          COMMIT_MSG=$(git log -1 --pretty=%s)
-          ART_PATH="${{ steps.additional_artifacts.outputs.black_reflection_path }}"
-          if [ -n "$ART_PATH" ] && [ -f "$ART_PATH" ]; then
-            FILENAME=$(basename "$ART_PATH")
-            RESPONSE=$(curl -s -F document=@"$ART_PATH" \
-                 -F chat_id="$TELEGRAM_CHAT_ID" \
-                 -F caption="[black-reflection] $FILENAME - $COMMIT_MSG" \
-                 https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendDocument)
-            MESSAGE_ID=$(echo $RESPONSE | jq '.result.message_id')
-            if [ "$MESSAGE_ID" != "null" ] && [ -n "$MESSAGE_ID" ]; then
-              curl -s -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/pinChatMessage" \
-                -d chat_id="$TELEGRAM_CHAT_ID" \
-                -d message_id="$MESSAGE_ID"
-            fi
-          else
-            echo "black-reflection artifact not found at $ART_PATH"
-          fi
-
-      - name: Send compiler Artifact to Telegram and Pin
-        run: |
-          COMMIT_MSG=$(git log -1 --pretty=%s)
-          ART_PATH="${{ steps.additional_artifacts.outputs.compiler_path }}"
-          if [ -n "$ART_PATH" ] && [ -f "$ART_PATH" ]; then
-            FILENAME=$(basename "$ART_PATH")
-            RESPONSE=$(curl -s -F document=@"$ART_PATH" \
-                 -F chat_id="$TELEGRAM_CHAT_ID" \
-                 -F caption="[compiler] $FILENAME - $COMMIT_MSG" \
-                 https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendDocument)
-            MESSAGE_ID=$(echo $RESPONSE | jq '.result.message_id')
-            if [ "$MESSAGE_ID" != "null" ] && [ -n "$MESSAGE_ID" ]; then
-              curl -s -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/pinChatMessage" \
-                -d chat_id="$TELEGRAM_CHAT_ID" \
-                -d message_id="$MESSAGE_ID"
-            fi
-          else
-            echo "compiler artifact not found at $ART_PATH"
-          fi
-
-      - name: Send ALL Debug APKs to Telegram and Pin
-        run: |
-          COMMIT_MSG=$(git log -1 --pretty=%s)
           for APK in ./app/build/outputs/apk/debug/*.apk; do
-            if [ -f "$APK" ]; then
-              RESPONSE=$(curl -s -F document=@"$APK" \
-                   -F chat_id="$TELEGRAM_CHAT_ID" \
-                   -F caption="[DEBUG] $(basename $APK) $COMMIT_MSG" \
-                   https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendDocument)
-              MESSAGE_ID=$(echo $RESPONSE | jq '.result.message_id')
-              if [ "$MESSAGE_ID" != "null" ] && [ -n "$MESSAGE_ID" ]; then
-                curl -s -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/pinChatMessage" \
-                  -d chat_id="$TELEGRAM_CHAT_ID" \
-                  -d message_id="$MESSAGE_ID"
-              fi
-            fi
+            [ -f "$APK" ] && send_and_pin "$APK" "[DEBUG] $(basename "$APK") $COMMIT_MSG"
           done
 
-      - name: Send ALL Release APKs to Telegram and Pin
-        run: |
-          COMMIT_MSG=$(git log -1 --pretty=%s)
           for APK in ./app/build/outputs/apk/release/*.apk; do
-            if [ -f "$APK" ]; then
-              RESPONSE=$(curl -s -F document=@"$APK" \
-                   -F chat_id="$TELEGRAM_CHAT_ID" \
-                   -F caption="[RELEASE] $(basename $APK) $COMMIT_MSG" \
-                   https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendDocument)
-              MESSAGE_ID=$(echo $RESPONSE | jq '.result.message_id')
-              if [ "$MESSAGE_ID" != "null" ] && [ -n "$MESSAGE_ID" ]; then
-                curl -s -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/pinChatMessage" \
-                  -d chat_id="$TELEGRAM_CHAT_ID" \
-                  -d message_id="$MESSAGE_ID"
-              fi
-            fi
+            [ -f "$APK" ] && send_and_pin "$APK" "[RELEASE] $(basename "$APK") $COMMIT_MSG"
           done
-

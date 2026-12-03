@@ -6,18 +6,22 @@
 #include <sys/stat.h>
 
 HOOK_JNI(jobject, openDexFileNative, JNIEnv *env, jobject obj,jstring sourceName, jstring outputName, jint flags,jobject loader, jobject elements) {
-    const char *sourceNameC = env->GetStringUTFChars(sourceName, JNI_FALSE);
-    ALOGD("openDexFileNative: %s", sourceNameC);
-    if(strstr(sourceNameC,"/blackbox/") != nullptr){
-
-
-
-
-        DexFileHook::setFileReadonly(sourceNameC);
+    jstring redirectedSource = sourceName;
+    if (sourceName != nullptr) {
+        redirectedSource = IO::redirectPath(env, sourceName);
+        if (redirectedSource != nullptr) {
+            const char *sourceNameC = env->GetStringUTFChars(redirectedSource, nullptr);
+            if (sourceNameC != nullptr) {
+                ALOGD("openDexFileNative: %s", sourceNameC);
+                if (strstr(sourceNameC, "/blackbox/") != nullptr) {
+                    DexFileHook::setFileReadonly(sourceNameC);
+                }
+                env->ReleaseStringUTFChars(redirectedSource, sourceNameC);
+            }
+        }
     }
-    jobject orig = orig_openDexFileNative(env, obj,sourceName,outputName,flags,loader,elements);
-    env->ReleaseStringUTFChars(sourceName, sourceNameC);
-    return orig;
+    jstring redirectedOutput = outputName != nullptr ? IO::redirectPath(env, outputName) : nullptr;
+    return orig_openDexFileNative(env, obj, redirectedSource, redirectedOutput, flags, loader, elements);
 }
 
 
@@ -34,15 +38,17 @@ void DexFileHook::setFileReadonly(const char* filePath) {
 
     
     if (stat(filePath, &fileStat) != 0) {
-        ALOGD("DexFileHook::setFileReadonly: %s 不存在",filePath);
+        ALOGD("DexFileHook::setFileReadonly: %s not found", filePath);
         return;
     }
 
-    
-    
-    if (chmod(filePath, S_IRUSR) != 0) {
-        ALOGD("DexFileHook::setFileReadonly: 设置文件 %s 为只读时出错",filePath);
+    if ((fileStat.st_mode & (S_IWUSR | S_IWGRP | S_IWOTH)) == 0) {
+        return;
+    }
+
+    if (chmod(filePath, fileStat.st_mode & ~(S_IWUSR | S_IWGRP | S_IWOTH)) != 0) {
+        ALOGD("DexFileHook::setFileReadonly: chmod failed for %s", filePath);
     } else {
-        ALOGD("DexFileHook::setFileReadonly: 设置文件 %s 为只读成功",filePath);
+        ALOGD("DexFileHook::setFileReadonly: chmod read-only ok for %s", filePath);
     }
 }

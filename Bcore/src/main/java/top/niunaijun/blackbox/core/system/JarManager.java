@@ -150,6 +150,7 @@ public class JarManager {
         
         if (targetFile.exists() && isFileValid(targetFile, jarDef)) {
             Log.d(TAG, "JAR file already exists and is valid: " + jarName);
+            targetFile.setReadOnly();
             mJarCache.put(jarName, targetFile);
             return;
         }
@@ -189,7 +190,13 @@ public class JarManager {
             }
             
             
+            if (targetFile.exists()) {
+                targetFile.setWritable(true);
+            }
             JarUtils.copyFileWithProgress(inputStream, targetFile, jarName);
+            if (targetFile.exists()) {
+                targetFile.setReadOnly();
+            }
             
         } finally {
             if (inputStream != null) {

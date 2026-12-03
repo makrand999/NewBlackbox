@@ -66,19 +66,28 @@ public class TrieTree {
     }
 
     public String search(String word) {
+        if (word == null) {
+            return null;
+        }
         TrieNode current = root;
-        for (int index = 0; index < word.length(); ++index) {
+        String matched = null;
+        int len = word.length();
+        for (int index = 0; index < len; ++index) {
             char content = word.charAt(index);
 
             TrieNode node = new TrieNode(content, null);
-            if (current.children.contains(node))
+            if (current.children.contains(node)) {
                 current = current.nextNode(content);
-            else
-                return null;
+            } else {
+                break;
+            }
 
-            if (current.isEnd)
-                return current.word;
+            if (current.isEnd && current.word != null) {
+                if (index == len - 1 || word.charAt(index + 1) == '/' || current.word.endsWith("/")) {
+                    matched = current.word;
+                }
+            }
         }
-        return null;
+        return matched;
     }
 }

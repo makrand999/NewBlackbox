@@ -2,6 +2,7 @@ package top.niunaijun.blackbox.fake.service;
 
 import android.app.AppOpsManager;
 import android.content.Context;
+import android.os.Build;
 import android.os.IBinder;
 
 import java.lang.reflect.Method;
@@ -13,6 +14,7 @@ import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.fake.hook.BinderInvocationStub;
 import top.niunaijun.blackbox.fake.hook.MethodHook;
 import top.niunaijun.blackbox.fake.hook.ProxyMethod;
+import top.niunaijun.blackbox.utils.AttributionSourceUtils;
 import top.niunaijun.blackbox.utils.MethodParameterUtils;
 import top.niunaijun.blackbox.utils.Slog;
 
@@ -44,36 +46,71 @@ public class IAppOpsManagerProxy extends BinderInvocationStub {
     @Override
     public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
         String methodName = method.getName();
-        
-        
-        
-        if (methodName.startsWith("check") || 
-            methodName.startsWith("note") || 
-            methodName.startsWith("start")) {
-            Slog.d(TAG, "AppOps invoke: Bypassing system for " + methodName + ", allowing operation");
-            return AppOpsManager.MODE_ALLOWED;
+
+        if (methodName.startsWith("check") ||
+                methodName.startsWith("note") ||
+                methodName.startsWith("start")) {
+            Slog.d(TAG, "AppOps invoke: Allowing operation for " + methodName);
+            return defaultReturnValue(method, args);
         }
-        
-        
+
         if (methodName.startsWith("finish")) {
-            Slog.d(TAG, "AppOps invoke: Bypassing system for " + methodName);
-            return null;
+            Slog.d(TAG, "AppOps invoke: Skipping finish for " + methodName);
+            return defaultReturnValue(method, args);
         }
-        
-        
+
         try {
+            AttributionSourceUtils.fixAttributionSourceInArgs(args);
             MethodParameterUtils.replaceFirstAppPkg(args);
             MethodParameterUtils.replaceLastUid(args);
             return super.invoke(proxy, method, args);
         } catch (SecurityException e) {
-            
             Slog.w(TAG, "AppOps invoke: SecurityException caught for " + methodName + ", allowing operation", e);
-            return AppOpsManager.MODE_ALLOWED;
+            return defaultReturnValue(method, args);
         } catch (Exception e) {
             Slog.e(TAG, "AppOps invoke: Error in method " + methodName, e);
-            
+            return defaultReturnValue(method, args);
+        }
+    }
+
+    private Object defaultReturnValue(Method method, Object[] args) {
+        Class<?> returnType = method.getReturnType();
+        if (returnType == void.class || returnType == Void.class) {
+            return null;
+        }
+        if (returnType == int.class || returnType == Integer.class) {
             return AppOpsManager.MODE_ALLOWED;
         }
+        if (returnType == boolean.class || returnType == Boolean.class) {
+            return Boolean.TRUE;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                && "android.app.SyncNotedAppOp".equals(returnType.getName())) {
+            int opCode = 0;
+            if (args != null) {
+                for (Object arg : args) {
+                    if (arg instanceof Integer) {
+                        opCode = (int) arg;
+                        break;
+                    }
+                }
+            }
+            try {
+                Class<?> clazz = Class.forName("android.app.SyncNotedAppOp");
+                try {
+                    return top.niunaijun.blackbox.utils.Reflector.on(clazz)
+                            .constructor(int.class, int.class, String.class, String.class)
+                            .newInstance(AppOpsManager.MODE_ALLOWED, opCode, null, top.niunaijun.blackbox.BlackBoxCore.getHostPkg());
+                } catch (Throwable ignored) {
+                    return top.niunaijun.blackbox.utils.Reflector.on(clazz)
+                            .constructor(int.class, String.class)
+                            .newInstance(opCode, null);
+                }
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+        return null;
     }
 
     @Override

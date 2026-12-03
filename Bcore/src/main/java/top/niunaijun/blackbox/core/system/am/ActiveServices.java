@@ -56,7 +56,11 @@ public class ActiveServices {
             @Override
             public void run() {
                 try {
-                    BlackBoxCore.getContext().startService(stubServiceIntent);
+                    if (requireForeground && top.niunaijun.blackbox.utils.compat.BuildCompat.isOreo()) {
+                        BlackBoxCore.getContext().startForegroundService(stubServiceIntent);
+                    } else {
+                        BlackBoxCore.getContext().startService(stubServiceIntent);
+                    }
                 } catch (Throwable e) {
                     e.printStackTrace();
                 }

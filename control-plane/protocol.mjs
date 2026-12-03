@@ -1,0 +1,442 @@
+export const subprotocol = 'newblackbox.test.v1';
+export const frameLimit = 256 * 1024;
+export const heartbeatSeconds = 15;
+export const offlineMillis = 45_000;
+export const apkLimit = 256 * 1024 * 1024;
+export const screenshotLimit = 8 * 1024 * 1024;
+
+export const errorCodes = {
+  lease_lost: -32001, device_not_ready: -32002, no_active_window: -32002,
+  stale_window: -32003, stale_revision: -32003, guest_exited: -32004,
+  guest_hung: -32004, unsupported: -32005, deadline_exceeded: -32006,
+  outcome_unknown: -32006, artifact_rejected: -32007, operation_conflict: -32008,
+  virtual_app_not_found: -32012, invalid_guest_file_request: -32013, guest_file_unavailable: -32014,
+  reset_incomplete: -32009, memory_range_invalid: -32010, memory_region_not_found: -32011,
+  element_not_found: -32015, snapshot_not_found: -32016, step_failed: -32017,
+};
+
+export class RequestError extends Error {
+  constructor(status, reason) {
+    super(reason);
+    this.status = status;
+  }
+}
+
+export function requireValid(condition, status = 400, reason = 'invalid_request') {
+  if (!condition) throw new RequestError(status, reason);
+}
+
+export const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+export const isId = value => typeof value === 'string' && /^[a-zA-Z0-9_.-]{1,100}$/.test(value);
+export const isNodeId = value => typeof value === 'string' && /^[a-zA-Z0-9_.#:-]{1,140}$/.test(value);
+export const isHash = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+export const isInteger = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
+const point = value => Array.isArray(value) && value.length === 2 &&
+  value.every(coordinate => isInteger(coordinate, 0, 16384));
+const normPoint = value => Array.isArray(value) && value.length === 2 &&
+  value.every(coordinate => typeof coordinate === 'number' && Number.isFinite(coordinate) &&
+    coordinate >= 0 && coordinate <= 1);
+const noArgs = args => Object.keys(args).length === 0;
+const maxRegionBytes = 16 * 1024;
+const memoryRegion = args => (args.window_id === undefined || isId(args.window_id)) &&
+  typeof args.region === 'string' && /^[a-zA-Z0-9_.-]{1,64}$/.test(args.region);
+const offset = args => isInteger(args.offset, 0, maxRegionBytes - 1);
+const only = (args, ...fields) => Object.keys(args).every(key => fields.includes(key));
+const boundedStr = (value, max = 256) => typeof value === 'string' && value.length > 0 && value.length <= max;
+const optionalWindowRevision = args =>
+  (args.window_id === undefined || isId(args.window_id)) &&
+  (args.revision === undefined || isInteger(args.revision, 0, Number.MAX_SAFE_INTEGER));
+
+function validSelector(sel) {
+  if (!isObject(sel)) return false;
+  if (!only(sel, 'node_id', 'resource_id', 'text', 'text_contains', 'description',
+    'description_contains', 'class_name', 'clickable', 'enabled', 'index')) return false;
+  const hasCriteria = sel.node_id !== undefined || sel.resource_id !== undefined ||
+    sel.text !== undefined || sel.text_contains !== undefined ||
+    sel.description !== undefined || sel.description_contains !== undefined ||
+    sel.class_name !== undefined || sel.clickable !== undefined || sel.enabled !== undefined;
+  if (!hasCriteria) return false;
+  return (sel.node_id === undefined || isNodeId(sel.node_id)) &&
+    (sel.resource_id === undefined || (typeof sel.resource_id === 'string' && sel.resource_id.length <= 256)) &&
+    (sel.text === undefined || (typeof sel.text === 'string' && sel.text.length <= 512)) &&
+    (sel.text_contains === undefined || (typeof sel.text_contains === 'string' && sel.text_contains.length <= 512)) &&
+    (sel.description === undefined || (typeof sel.description === 'string' && sel.description.length <= 512)) &&
+    (sel.description_contains === undefined || (typeof sel.description_contains === 'string' && sel.description_contains.length <= 512)) &&
+    (sel.class_name === undefined || (typeof sel.class_name === 'string' && sel.class_name.length <= 256)) &&
+    (sel.clickable === undefined || typeof sel.clickable === 'boolean') &&
+    (sel.enabled === undefined || typeof sel.enabled === 'boolean') &&
+    (sel.index === undefined || isInteger(sel.index, 0, 1000));
+}
+
+function validTarget(args) {
+  const hasNode = args.node_id !== undefined;
+  const hasSel = args.selector !== undefined;
+  const hasPx = args.x_px !== undefined || args.y_px !== undefined;
+  const hasNorm = args.x_norm !== undefined || args.y_norm !== undefined;
+  if (!hasNode && !hasSel && !hasPx && !hasNorm) return false;
+  if (hasNode && !isNodeId(args.node_id)) return false;
+  if (hasSel && !validSelector(args.selector)) return false;
+  if (hasPx && !point([args.x_px, args.y_px])) return false;
+  if (hasNorm && !normPoint([args.x_norm, args.y_norm])) return false;
+  return true;
+}
+
+function validOptionalTargetNodeOrSelector(args) {
+  if (args.node_id !== undefined && !isNodeId(args.node_id)) return false;
+  if (args.selector !== undefined && !validSelector(args.selector)) return false;
+  return true;
+}
+
+function validMemoryWrite(args) {
+  const value = args.data_base64;
+  if (!only(args, 'window_id', 'region', 'offset', 'data_base64') ||
+      !memoryRegion(args) || !offset(args) || typeof value !== 'string' || value.length < 4 ||
+      value.length > 4 * Math.ceil(maxRegionBytes / 3)) return false;
+  const decoded = Buffer.from(value, 'base64');
+  return decoded.length > 0 && decoded.length <= maxRegionBytes - args.offset &&
+    decoded.toString('base64') === value;
+}
+
+const guestFileScope = args => ['obb', 'external_files', 'files', 'shared_prefs', 'databases'].includes(args.scope);
+
+const maxProcFileBytes = 2 * 1024 * 1024;
+const maxProcReadBytes = 32 * 1024;
+const allowedProcFiles = new Set([
+  'status', 'stat', 'statm', 'smaps_rollup', 'smaps', 'maps', 'cmdline', 'comm',
+  'oom_score', 'oom_score_adj', 'oom_adj', 'limits', 'io', 'sched', 'schedstat',
+  'wchan', 'cgroup', 'mountinfo',
+]);
+const allowedProcTaskFiles = new Set([
+  'status', 'stat', 'statm', 'comm', 'sched', 'schedstat', 'wchan', 'io',
+]);
+const isNumericProcId = value => typeof value === 'string' && /^[0-9]{1,10}$/.test(value);
+
+function hasSafeProcSegments(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 256) return false;
+  if (value.startsWith('/') || value.endsWith('/') || value.includes('//') ||
+      value.includes('\\') || /[\x00-\x1f\x7f]/.test(value)) {
+    return false;
+  }
+  return value.split('/').every(part => part.length > 0 && part !== '.' && part !== '..');
+}
+
+function validProcListPath(value) {
+  if (value === '') return true;
+  if (!hasSafeProcSegments(value)) return false;
+  const parts = value.split('/');
+  if (parts.length === 1) return ['fd', 'fdinfo', 'task'].includes(parts[0]);
+  if (parts.length === 2) return parts[0] === 'task' && isNumericProcId(parts[1]);
+  return false;
+}
+
+function validProcReadPath(value) {
+  if (!hasSafeProcSegments(value)) return false;
+  const parts = value.split('/');
+  if (parts.length === 1) return allowedProcFiles.has(parts[0]);
+  if (parts.length === 2) return parts[0] === 'fdinfo' && isNumericProcId(parts[1]);
+  if (parts.length === 3) {
+    return parts[0] === 'task' && isNumericProcId(parts[1]) && allowedProcTaskFiles.has(parts[2]);
+  }
+  return false;
+}
+
+function relativeGuestPath(value) {
+  if (typeof value !== 'string' || value.length > 512) return false;
+  const segments = value.split('/');
+  return segments.length <= 32 && segments.every(segment => segment.length >= 1 && segment.length <= 128 &&
+    segment !== '.' && segment !== '..' && !/[\\\x00-\x1f\x7f]/.test(segment));
+}
+
+function validGuestWrite(args) {
+  if (!only(args, 'scope', 'path', 'data_base64', 'append', 'create_parents') ||
+      !guestFileScope(args) || !relativeGuestPath(args.path) ||
+      (args.append !== undefined && typeof args.append !== 'boolean') ||
+      (args.create_parents !== undefined && typeof args.create_parents !== 'boolean')) {
+    return false;
+  }
+  const value = args.data_base64;
+  const maxWriteBytes = 64 * 1024;
+  if (typeof value !== 'string' || value.length < 4 || value.length > 4 * Math.ceil(maxWriteBytes / 3)) {
+    return false;
+  }
+  const decoded = Buffer.from(value, 'base64');
+  return decoded.length >= 1 && decoded.length <= maxWriteBytes && decoded.toString('base64') === value;
+}
+
+function validExtras(extras) {
+  if (!isObject(extras)) return false;
+  const entries = Object.entries(extras);
+  if (entries.length > 32) return false;
+  return entries.every(([k, v]) => boundedStr(k, 128) &&
+    (typeof v === 'string' ? v.length <= 2048 :
+      typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))));
+}
+
+function validLaunch(args) {
+  if (noArgs(args)) return true;
+  if (!only(args, 'component', 'action', 'data_uri', 'mime_type', 'categories',
+    'extras', 'clear_task', 'wait_for_window')) return false;
+  return (args.component === undefined || boundedStr(args.component, 256)) &&
+    (args.action === undefined || boundedStr(args.action, 256)) &&
+    (args.data_uri === undefined || boundedStr(args.data_uri, 2048)) &&
+    (args.mime_type === undefined || boundedStr(args.mime_type, 128)) &&
+    (args.categories === undefined || (Array.isArray(args.categories) &&
+      args.categories.length <= 8 && args.categories.every(c => boundedStr(c, 128)))) &&
+    (args.extras === undefined || validExtras(args.extras)) &&
+    (args.clear_task === undefined || typeof args.clear_task === 'boolean') &&
+    (args.wait_for_window === undefined || typeof args.wait_for_window === 'boolean');
+}
+
+function validSendBroadcast(args) {
+  if (!only(args, 'action', 'component', 'data_uri', 'extras')) return false;
+  if (args.action === undefined && args.component === undefined) return false;
+  return (args.action === undefined || boundedStr(args.action, 256)) &&
+    (args.component === undefined || boundedStr(args.component, 256)) &&
+    (args.data_uri === undefined || boundedStr(args.data_uri, 2048)) &&
+    (args.extras === undefined || validExtras(args.extras));
+}
+
+function validWaitFor(args) {
+  if (!only(args, 'selector', 'text', 'text_contains', 'resource_id', 'description',
+    'activity_name', 'gone', 'idle_ms', 'timeout_ms', 'poll_ms')) return false;
+  const hasCondition = args.selector !== undefined || args.text !== undefined ||
+    args.text_contains !== undefined || args.resource_id !== undefined ||
+    args.description !== undefined || args.activity_name !== undefined ||
+    args.idle_ms !== undefined;
+  if (!hasCondition) return false;
+  return (args.selector === undefined || validSelector(args.selector)) &&
+    (args.text === undefined || (typeof args.text === 'string' && args.text.length <= 512)) &&
+    (args.text_contains === undefined || (typeof args.text_contains === 'string' && args.text_contains.length <= 512)) &&
+    (args.resource_id === undefined || (typeof args.resource_id === 'string' && args.resource_id.length <= 256)) &&
+    (args.description === undefined || (typeof args.description === 'string' && args.description.length <= 512)) &&
+    (args.activity_name === undefined || boundedStr(args.activity_name, 256)) &&
+    (args.gone === undefined || typeof args.gone === 'boolean') &&
+    (args.idle_ms === undefined || isInteger(args.idle_ms, 100, 10_000)) &&
+    (args.timeout_ms === undefined || isInteger(args.timeout_ms, 100, 60_000)) &&
+    (args.poll_ms === undefined || isInteger(args.poll_ms, 50, 2000));
+}
+
+function validPlugins(args) {
+  if (noArgs(args)) return true;
+  if (!only(args, 'mock_location', 'permissions', 'network', 'biometric')) return false;
+  if (args.mock_location !== undefined) {
+    const loc = args.mock_location;
+    if (!isObject(loc) || !only(loc, 'latitude', 'longitude', 'accuracy') ||
+        !Number.isFinite(loc.latitude) || Math.abs(loc.latitude) > 90 ||
+        !Number.isFinite(loc.longitude) || Math.abs(loc.longitude) > 180 ||
+        (loc.accuracy !== undefined && (!Number.isFinite(loc.accuracy) || loc.accuracy < 0 || loc.accuracy > 100_000))) {
+      return false;
+    }
+  }
+  if (args.permissions !== undefined) {
+    const perms = args.permissions;
+    if (!isObject(perms) || !only(perms, 'mode', 'grant', 'deny') ||
+        !['auto_grant', 'auto_deny', 'custom'].includes(perms.mode)) return false;
+    for (const key of ['grant', 'deny']) {
+      if (perms[key] !== undefined && (!Array.isArray(perms[key]) || perms[key].length > 64 ||
+          !perms[key].every(p => boundedStr(p, 128)))) return false;
+    }
+  }
+  if (args.network !== undefined) {
+    const net = args.network;
+    if (!isObject(net) || !only(net, 'capture', 'offline', 'rules') ||
+        (net.capture !== undefined && typeof net.capture !== 'boolean') ||
+        (net.offline !== undefined && typeof net.offline !== 'boolean')) return false;
+    if (net.rules !== undefined) {
+      if (!Array.isArray(net.rules) || net.rules.length > 32) return false;
+      for (const rule of net.rules) {
+        if (!isObject(rule) || !only(rule, 'id', 'url_contains', 'host', 'method',
+            'status_code', 'headers', 'body', 'delay_ms', 'fail_io')) return false;
+        if ((rule.id !== undefined && !boundedStr(rule.id, 64)) ||
+            (rule.url_contains !== undefined && (typeof rule.url_contains !== 'string' || rule.url_contains.length > 256)) ||
+            (rule.host !== undefined && (typeof rule.host !== 'string' || rule.host.length > 128)) ||
+            (rule.method !== undefined && (typeof rule.method !== 'string' || rule.method.length > 16)) ||
+            (rule.status_code !== undefined && !isInteger(rule.status_code, 100, 599)) ||
+            (rule.body !== undefined && (typeof rule.body !== 'string' || rule.body.length > 65536)) ||
+            (rule.delay_ms !== undefined && !isInteger(rule.delay_ms, 0, 10_000)) ||
+            (rule.fail_io !== undefined && typeof rule.fail_io !== 'boolean')) return false;
+        if (rule.headers !== undefined) {
+          if (!isObject(rule.headers) || Object.keys(rule.headers).length > 16) return false;
+          if (!Object.entries(rule.headers).every(([k, v]) =>
+            boundedStr(k, 64) && typeof v === 'string' && v.length <= 512)) return false;
+        }
+      }
+    }
+  }
+  if (args.biometric !== undefined) {
+    const bio = args.biometric;
+    if (!isObject(bio) || !only(bio, 'mode', 'error_code', 'error_message') ||
+        !['succeed', 'fail', 'cancel', 'none'].includes(bio.mode) ||
+        (bio.error_code !== undefined && !isInteger(bio.error_code, -1000, 1000)) ||
+        (bio.error_message !== undefined && (typeof bio.error_message !== 'string' || bio.error_message.length > 200))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const stepCommands = new Set([
+  'wait_for', 'tap', 'long_press', 'swipe', 'type', 'set_text', 'key',
+  'scroll_to', 'get_ui_tree', 'sleep', 'assert_visible', 'assert_not_visible',
+]);
+
+function validStep(step) {
+  if (!isObject(step) || !only(step, 'command', 'args') || typeof step.command !== 'string' ||
+      !stepCommands.has(step.command)) return false;
+  const stepArgs = step.args === undefined ? {} : step.args;
+  if (!isObject(stepArgs)) return false;
+  if (step.command === 'sleep') {
+    return only(stepArgs, 'ms') && isInteger(stepArgs.ms, 1, 5000);
+  }
+  if (step.command === 'assert_visible' || step.command === 'assert_not_visible') {
+    if (!only(stepArgs, 'selector', 'text', 'text_contains', 'resource_id', 'description', 'activity_name')) {
+      return false;
+    }
+    const hasCond = stepArgs.selector !== undefined || stepArgs.text !== undefined ||
+      stepArgs.text_contains !== undefined || stepArgs.resource_id !== undefined ||
+      stepArgs.description !== undefined || stepArgs.activity_name !== undefined;
+    return hasCond && (stepArgs.selector === undefined || validSelector(stepArgs.selector));
+  }
+  return validators[step.command](stepArgs);
+}
+
+const validators = {
+  list_installed_apps: args => only(args, 'user_id', 'offset') &&
+    (args.user_id === undefined || isInteger(args.user_id, 0, 2147483647)) &&
+    (args.offset === undefined || isInteger(args.offset, 0, 2147483647)),
+  attach_app: args => only(args, 'user_id', 'package_name') &&
+    isInteger(args.user_id, 0, 2147483647) && isId(args.package_name),
+  list_host_apps: args => only(args, 'query', 'offset', 'include_system') &&
+    (args.query === undefined || (typeof args.query === 'string' && args.query.length <= 128)) &&
+    (args.offset === undefined || isInteger(args.offset, 0, 2147483647)) &&
+    (args.include_system === undefined || typeof args.include_system === 'boolean'),
+  clone_host_app: args => only(args, 'package_name') && isId(args.package_name),
+  install_apk: args => only(args, 'artifact_id', 'split_artifact_ids', 'replace') &&
+    isId(args.artifact_id) &&
+    (args.split_artifact_ids === undefined || (Array.isArray(args.split_artifact_ids) &&
+      args.split_artifact_ids.length >= 1 && args.split_artifact_ids.length <= 16 &&
+      args.split_artifact_ids.every(isId))) &&
+    (args.replace === undefined || typeof args.replace === 'boolean'),
+  launch: validLaunch,
+  send_broadcast: validSendBroadcast,
+  inspect_guest: noArgs,
+  get_guest_launch_trace: noArgs,
+  list_guest_files: args => only(args, 'scope', 'path', 'offset') && guestFileScope(args) &&
+    (args.path === undefined || args.path === '' || relativeGuestPath(args.path)) &&
+    (args.offset === undefined || isInteger(args.offset, 0, 4096)),
+  read_guest_file: args => only(args, 'scope', 'path', 'offset', 'length') && guestFileScope(args) &&
+    relativeGuestPath(args.path) &&
+    (args.offset === undefined || isInteger(args.offset, 0, Number.MAX_SAFE_INTEGER - 32768)) &&
+    (args.length === undefined || isInteger(args.length, 1, 32768)),
+  write_guest_file: validGuestWrite,
+  delete_guest_file: args => only(args, 'scope', 'path') && guestFileScope(args) && relativeGuestPath(args.path),
+  get_guest_meminfo: args => only(args, 'package_name', 'pid', 'include_host') &&
+    (args.package_name === undefined || isId(args.package_name)) &&
+    (args.pid === undefined || isInteger(args.pid, 1, 2147483647)) &&
+    (args.include_host === undefined || typeof args.include_host === 'boolean'),
+  list_guest_proc: args => only(args, 'pid', 'path') &&
+    (args.pid === undefined || isInteger(args.pid, 1, 2147483647)) &&
+    (args.path === undefined || (typeof args.path === 'string' && validProcListPath(args.path))),
+  read_guest_proc: args => only(args, 'pid', 'path', 'offset', 'length') &&
+    (args.pid === undefined || isInteger(args.pid, 1, 2147483647)) &&
+    validProcReadPath(args.path) &&
+    (args.offset === undefined || isInteger(args.offset, 0, maxProcFileBytes)) &&
+    (args.length === undefined || isInteger(args.length, 1, maxProcReadBytes)),
+  sample_guest_threads: args => only(args, 'process_name') &&
+    (args.process_name === undefined || (typeof args.process_name === 'string' &&
+      /^[A-Za-z0-9_.:-]{1,200}$/.test(args.process_name))),
+  stop: noArgs,
+  get_ui_tree: args => only(args, 'window_id', 'since_revision', 'include_layout_wrappers') &&
+    (args.window_id === undefined || isId(args.window_id)) &&
+    (args.since_revision === undefined || (isId(args.window_id) && isInteger(args.since_revision, 0, Number.MAX_SAFE_INTEGER))) &&
+    (args.include_layout_wrappers === undefined || typeof args.include_layout_wrappers === 'boolean'),
+  tap: args => only(args, 'window_id', 'revision', 'node_id', 'selector', 'x_px', 'y_px', 'x_norm', 'y_norm') &&
+    optionalWindowRevision(args) && validTarget(args),
+  long_press: args => only(args, 'window_id', 'revision', 'node_id', 'selector', 'x_px', 'y_px', 'x_norm', 'y_norm', 'duration_ms') &&
+    optionalWindowRevision(args) && validTarget(args) &&
+    (args.duration_ms === undefined || isInteger(args.duration_ms, 300, 5000)),
+  swipe: args => only(args, 'window_id', 'revision', 'from_px', 'to_px', 'from_norm', 'to_norm', 'duration_ms') &&
+    optionalWindowRevision(args) &&
+    ((point(args.from_px) && point(args.to_px) && args.from_norm === undefined && args.to_norm === undefined) ||
+      (normPoint(args.from_norm) && normPoint(args.to_norm) && args.from_px === undefined && args.to_px === undefined)) &&
+    isInteger(args.duration_ms, 50, 2000),
+  type: args => only(args, 'window_id', 'revision', 'text', 'node_id', 'selector', 'clear') &&
+    optionalWindowRevision(args) && typeof args.text === 'string' && args.text.length <= 4096 &&
+    validOptionalTargetNodeOrSelector(args) && (args.clear === undefined || typeof args.clear === 'boolean'),
+  set_text: args => only(args, 'window_id', 'revision', 'text', 'node_id', 'selector', 'replace') &&
+    optionalWindowRevision(args) && typeof args.text === 'string' && args.text.length <= 4096 &&
+    validOptionalTargetNodeOrSelector(args) && (args.replace === undefined || typeof args.replace === 'boolean'),
+  key: args => only(args, 'window_id', 'revision', 'key') &&
+    optionalWindowRevision(args) &&
+    ['back', 'enter', 'delete', 'tab', 'up', 'down', 'left', 'right'].includes(args.key),
+  scroll_to: args => only(args, 'window_id', 'selector', 'direction', 'max_swipes', 'container_node_id') &&
+    (args.window_id === undefined || isId(args.window_id)) &&
+    validSelector(args.selector) &&
+    (args.direction === undefined || ['down', 'up', 'left', 'right'].includes(args.direction)) &&
+    (args.max_swipes === undefined || isInteger(args.max_swipes, 1, 20)) &&
+    (args.container_node_id === undefined || isNodeId(args.container_node_id)),
+  wait_for: validWaitFor,
+  run_steps: args => only(args, 'steps', 'stop_on_error', 'capture_on_failure') &&
+    Array.isArray(args.steps) && args.steps.length >= 1 && args.steps.length <= 32 &&
+    args.steps.every(validStep) &&
+    (args.stop_on_error === undefined || typeof args.stop_on_error === 'boolean') &&
+    (args.capture_on_failure === undefined || typeof args.capture_on_failure === 'boolean'),
+  screenshot: args => only(args, 'window_id', 'format', 'max_width_px') &&
+    (args.window_id === undefined || isId(args.window_id)) &&
+    (args.format === undefined || ['jpeg', 'webp'].includes(args.format)) &&
+    (args.max_width_px === undefined || isInteger(args.max_width_px, 64, 1920)),
+  get_logs: args => only(args, 'after_cursor', 'limit', 'min_level', 'tag_filter') &&
+    (args.after_cursor === undefined || isInteger(args.after_cursor, 0, Number.MAX_SAFE_INTEGER)) &&
+    (args.limit === undefined || isInteger(args.limit, 1, 200)) &&
+    (args.min_level === undefined || ['V', 'D', 'I', 'W', 'E'].includes(args.min_level)) &&
+    (args.tag_filter === undefined || (typeof args.tag_filter === 'string' && args.tag_filter.length <= 128)),
+  get_failure_bundle: noArgs,
+  get_notifications: args => only(args, 'active_only', 'clear') &&
+    (args.active_only === undefined || typeof args.active_only === 'boolean') &&
+    (args.clear === undefined || typeof args.clear === 'boolean'),
+  get_network_logs: args => only(args, 'after_id', 'limit', 'clear') &&
+    (args.after_id === undefined || isInteger(args.after_id, 0, Number.MAX_SAFE_INTEGER)) &&
+    (args.limit === undefined || isInteger(args.limit, 1, 200)) &&
+    (args.clear === undefined || typeof args.clear === 'boolean'),
+  reset_state: args => (args.mode === 'fresh' && only(args, 'mode')) ||
+    (args.mode === 'snapshot' && only(args, 'mode', 'snapshot_id', 'snapshot_name', 'allow_version_mismatch') &&
+      ((args.snapshot_id !== undefined && isId(args.snapshot_id)) ||
+        (args.snapshot_name !== undefined && typeof args.snapshot_name === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(args.snapshot_name))) &&
+      (args.allow_version_mismatch === undefined || typeof args.allow_version_mismatch === 'boolean')),
+  create_snapshot: args => noArgs(args) || (only(args, 'name', 'persistent') &&
+    (args.name === undefined || (typeof args.name === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(args.name))) &&
+    (args.persistent === undefined || typeof args.persistent === 'boolean')),
+  list_snapshots: args => only(args, 'package_name') &&
+    (args.package_name === undefined || isId(args.package_name)),
+  delete_snapshot: args => only(args, 'snapshot_id') && isId(args.snapshot_id),
+  memory_list: args => only(args, 'window_id') && (args.window_id === undefined || isId(args.window_id)),
+  memory_dump: args => only(args, 'window_id', 'region') && memoryRegion(args),
+  memory_read: args => only(args, 'window_id', 'region', 'offset', 'length') &&
+    memoryRegion(args) && offset(args) && isInteger(args.length, 1, maxRegionBytes - args.offset),
+  memory_write: validMemoryWrite,
+  configure_plugins: validPlugins,
+};
+
+export const isMutation = command =>
+  !['get_ui_tree', 'screenshot', 'get_logs', 'get_failure_bundle', 'get_notifications',
+    'get_network_logs', 'wait_for', 'inspect_guest', 'sample_guest_threads',
+    'get_guest_launch_trace', 'list_guest_files', 'read_guest_file', 'get_guest_meminfo',
+    'list_guest_proc', 'read_guest_proc', 'list_installed_apps',
+    'list_host_apps', 'list_snapshots', 'memory_list', 'memory_dump', 'memory_read'].includes(command);
+
+export function validateCommand(body) {
+  requireValid(isObject(body) && typeof body.command === 'string' &&
+    Object.hasOwn(validators, body.command) && isObject(body.args));
+  requireValid(validators[body.command](body.args));
+  requireValid(body.timeout_ms === undefined || isInteger(body.timeout_ms, 100, 120_000));
+  return { command: body.command, args: body.args, timeout_ms: body.timeout_ms ?? 30_000 };
+}
+
+export function canonicalJson(value) {
+  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
+  if (isObject(value)) {
+    return '{' + Object.keys(value).sort()
+      .map(key => JSON.stringify(key) + ':' + canonicalJson(value[key])).join(',') + '}';
+  }
+  return JSON.stringify(value);
+}

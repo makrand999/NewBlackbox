@@ -15,19 +15,11 @@ bool disable_hidden_api(JNIEnv *env) {
     long android_version = std::strtol(version_str, nullptr, 10);
 
     
-    if (android_version < 29) {
-        ALOGD("HiddenAPI: Android version < 29, no need to disable");
+    if (android_version < 28) {
+        ALOGD("HiddenAPI: Android version < 28, no need to disable");
         return true;
     }
 
-    SandHook::ElfImg *elf_img = new SandHook::ElfImg("libart.so");
-    if (!elf_img->isValid()) {
-        ALOGE("HiddenAPI: Failed to load libart.so");
-        delete elf_img;
-        return false;
-    }
-
-    
     void *addr = nullptr;
     const char* symbol_names[] = {
         "_ZN3artL32VMRuntime_setHiddenApiExemptionsEP7_JNIEnvP7_jclassP13_jobjectArray",
@@ -36,15 +28,35 @@ bool disable_hidden_api(JNIEnv *env) {
         nullptr
     };
 
-    for (int i = 0; symbol_names[i] != nullptr; i++) {
-        addr = (void*)elf_img->getSymbAddress(symbol_names[i]);
-        if (addr) {
-            ALOGD("HiddenAPI: Found symbol %s at %p", symbol_names[i], addr);
-            break;
+    void *art_handle = xdl_open("libart.so", XDL_DEFAULT);
+    if (art_handle) {
+        for (int i = 0; symbol_names[i] != nullptr && !addr; i++) {
+            addr = xdl_sym(art_handle, symbol_names[i], nullptr);
+            if (!addr) {
+                addr = xdl_dsym(art_handle, symbol_names[i], nullptr);
+            }
+            if (addr) {
+                ALOGD("HiddenAPI: Found symbol via xdl %s at %p", symbol_names[i], addr);
+            }
         }
+        xdl_close(art_handle);
     }
 
-    delete elf_img;
+    if (!addr) {
+        SandHook::ElfImg *elf_img = new SandHook::ElfImg("libart.so");
+        if (elf_img->isValid()) {
+            for (int i = 0; symbol_names[i] != nullptr; i++) {
+                addr = (void*)elf_img->getSymbAddress(symbol_names[i]);
+                if (addr) {
+                    ALOGD("HiddenAPI: Found symbol via ElfImg %s at %p", symbol_names[i], addr);
+                    break;
+                }
+            }
+        } else {
+            ALOGE("HiddenAPI: Failed to load libart.so");
+        }
+        delete elf_img;
+    }
     
     if (!addr) {
         ALOGE("HiddenAPI: Didn't find setHiddenApiExemptions in any form");

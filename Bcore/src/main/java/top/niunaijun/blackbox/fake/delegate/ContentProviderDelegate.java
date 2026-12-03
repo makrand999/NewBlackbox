@@ -73,8 +73,14 @@ public class ContentProviderDelegate {
             if (!sInjected.contains(providerName)) {
                 sInjected.add(providerName);
                 final IInterface iInterface = BRActivityThreadProviderClientRecordP.get(value).mProvider();
-                BRActivityThreadProviderClientRecordP.get(value)._set_mProvider(new ContentProviderStub().wrapper(iInterface, BlackBoxCore.getHostPkg()));
-                BRActivityThreadProviderClientRecordP.get(value)._set_mNames(new String[]{providerName});
+                IInterface wrapped;
+                if ("settings".equals(providerName) || "media".equals(providerName) || "telephony".equals(providerName)) {
+                    wrapped = new top.niunaijun.blackbox.fake.service.context.providers.SystemProviderStub()
+                            .wrapper(iInterface, BlackBoxCore.getHostPkg());
+                } else {
+                    wrapped = new ContentProviderStub().wrapper(iInterface, BlackBoxCore.getHostPkg());
+                }
+                BRActivityThreadProviderClientRecordP.get(value)._set_mProvider(wrapped);
             }
         }
     }

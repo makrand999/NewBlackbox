@@ -1,6 +1,7 @@
 package top.niunaijun.blackbox.core.env;
 
 import android.content.ComponentName;
+import android.content.Intent;
 import android.os.Build;
 
 import java.util.ArrayList;
@@ -36,6 +37,14 @@ public class AppSystemEnv {
 
         
         sSystemPackages.add("com.coloros.safecenter");
+        sSystemPackages.add("com.android.providers.downloads");
+        sSystemPackages.add("com.android.providers.contacts");
+        sSystemPackages.add("com.android.providers.calendar");
+        sSystemPackages.add("com.android.documentsui");
+        sSystemPackages.add("com.google.android.documentsui");
+        sSystemPackages.add("com.android.permissioncontroller");
+        sSystemPackages.add("com.google.android.permissioncontroller");
+        sSystemPackages.add("com.android.chrome");
 
         
         sSuPackages.add("com.noshufou.android.su");
@@ -56,11 +65,28 @@ public class AppSystemEnv {
     }
 
     public static boolean isOpenPackage(String packageName) {
-        return sSystemPackages.contains(packageName);
+        return sSystemPackages.contains(packageName) || isHostGooglePackage(packageName);
     }
 
     public static boolean isOpenPackage(ComponentName componentName) {
         return componentName != null && isOpenPackage(componentName.getPackageName());
+    }
+
+    public static boolean isHostGooglePackage(String packageName) {
+        return "com.android.vending".equals(packageName)
+                || "com.google.android.gms".equals(packageName)
+                || "com.google.android.gsf".equals(packageName);
+    }
+
+    public static boolean targetsHostGooglePackage(Intent intent) {
+        if (intent == null) {
+            return false;
+        }
+        if (intent.getComponent() == null && intent.getSelector() != null) {
+            intent = intent.getSelector();
+        }
+        ComponentName component = intent.getComponent();
+        return isHostGooglePackage(component == null ? intent.getPackage() : component.getPackageName());
     }
 
     public static boolean isBlackPackage(String packageName) {

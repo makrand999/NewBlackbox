@@ -107,7 +107,7 @@ dependencies {
 
     implementation 'com.github.tiann:FreeReflection:3.2.2'
 
+    testImplementation libs.junit
+    testImplementation 'org.json:json:20160810'
 
-
-    
 }

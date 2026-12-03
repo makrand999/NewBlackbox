@@ -7,6 +7,7 @@ import android.webkit.URLUtil
 import androidx.lifecycle.MutableLiveData
 import java.io.File
 import top.niunaijun.blackbox.BlackBoxCore
+import top.niunaijun.blackbox.bridge.BridgePolicy
 import top.niunaijun.blackbox.utils.AbiUtils
 import top.niunaijun.blackboxa.R
 import top.niunaijun.blackboxa.app.AppManager
@@ -448,7 +449,7 @@ class AppsRepository {
     private fun scanUser() {
         try {
             val blackBoxCore = BlackBoxCore.get()
-            val userList = blackBoxCore.users
+            val userList = blackBoxCore.users.filterNot { BridgePolicy.isTestUser(it.id) }
 
             if (userList.isEmpty()) {
                 return

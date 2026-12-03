@@ -45,6 +45,32 @@ public class IConnectivityManagerProxy extends BinderInvocationStub {
         return false;
     }
 
+    @Override
+    public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+        if (top.niunaijun.blackbox.bridge.GuestBridgePlugins.isNetworkOffline()) {
+            String name = method.getName();
+            switch (name) {
+                case "getActiveNetworkInfo":
+                case "getActiveNetwork":
+                case "getNetworkCapabilities":
+                case "getLinkProperties":
+                case "getNetworkInfo":
+                case "getActiveNetworkInfoForUid":
+                case "getNetworkForType":
+                    return null;
+                case "getAllNetworkInfo":
+                    return new NetworkInfo[0];
+                case "getAllNetworks":
+                    return android.os.Build.VERSION.SDK_INT >= 21 ? new Network[0] : new Object[0];
+                case "isNetworkValidated":
+                case "isActiveNetworkMetered":
+                case "isPrivateDnsActive":
+                    return false;
+            }
+        }
+        return super.invoke(proxy, method, args);
+    }
+
     
     private static Object createNetworkInfo(int type, int subType, String typeName, String subTypeName) {
         try {

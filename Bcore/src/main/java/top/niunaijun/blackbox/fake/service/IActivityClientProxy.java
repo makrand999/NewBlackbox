@@ -43,7 +43,17 @@ public class IActivityClientProxy extends ClassInvocationStub {
 
     @Override
     public boolean isBadEnv() {
-        return false;
+        try {
+            Object controller = top.niunaijun.blackbox.utils.Reflector
+                    .on("android.app.ActivityClient")
+                    .method("getActivityClientController")
+                    .call();
+            return controller == null
+                    || !java.lang.reflect.Proxy.isProxyClass(controller.getClass())
+                    || controller != getProxyInvocation();
+        } catch (Throwable e) {
+            return false;
+        }
     }
 
     @Override

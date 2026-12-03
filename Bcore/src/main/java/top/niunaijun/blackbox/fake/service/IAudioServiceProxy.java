@@ -78,6 +78,16 @@ public class IAudioServiceProxy extends BinderInvocationStub {
     }
 
     @Override
+    public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+        if (args != null) {
+            top.niunaijun.blackbox.utils.AttributionSourceUtils.fixAttributionSourceInArgs(args);
+            top.niunaijun.blackbox.utils.MethodParameterUtils.replaceFirstAppPkg(args);
+            top.niunaijun.blackbox.utils.MethodParameterUtils.replaceLastUid(args);
+        }
+        return super.invoke(proxy, method, args);
+    }
+
+    @Override
     public boolean isBadEnv() {
         return false;
     }
@@ -161,11 +171,7 @@ public class IAudioServiceProxy extends BinderInvocationStub {
     public static class SetMicrophoneMuteForUser extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            Slog.d(TAG, "AudioService: setMicrophoneMuteForUser called, forcing unmute");
-            
-            if (args != null && args.length > 1) {
-                args[1] = false; 
-            }
+            Slog.d(TAG, "AudioService: setMicrophoneMuteForUser forwarding with normalized args");
             return method.invoke(who, args);
         }
     }

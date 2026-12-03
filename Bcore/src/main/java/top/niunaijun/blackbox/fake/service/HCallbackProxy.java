@@ -101,15 +101,23 @@ public class HCallbackProxy implements IInjectHook, Handler.Callback {
     }
 
     private Object getLaunchActivityItem(Object clientTransaction) {
-        List<Object> mActivityCallbacks = BRClientTransaction.get(clientTransaction).mActivityCallbacks();
+        black.android.app.servertransaction.ClientTransactionContext tx = BRClientTransaction.get(clientTransaction);
+        List<Object> mActivityCallbacks = tx._check_getTransactionItems() != null ? tx.getTransactionItems() : null;
+        if (mActivityCallbacks == null) {
+            mActivityCallbacks = tx.mTransactionItems();
+        }
+        if (mActivityCallbacks == null) {
+            mActivityCallbacks = tx.mActivityCallbacks();
+        }
 
         if (mActivityCallbacks == null) {
             Slog.e(TAG, "mActivityCallbacks is null for clientTransaction: " + clientTransaction);
             return null;
         }
 
+        String launchActivityItemName = BRLaunchActivityItem.getRealClass().getName();
         for (Object obj : mActivityCallbacks) {
-            if (BRLaunchActivityItem.getRealClass().getName().equals(obj.getClass().getCanonicalName())) {
+            if (obj != null && launchActivityItemName.equals(obj.getClass().getName())) {
                 return obj;
             }
         }
@@ -131,8 +139,15 @@ public class HCallbackProxy implements IInjectHook, Handler.Callback {
         Intent intent;
         IBinder token;
         if (BuildCompat.isPie()) {
-            intent = BRLaunchActivityItem.get(r).mIntent();
+            LaunchActivityItemContext launchItem = BRLaunchActivityItem.get(r);
+            intent = launchItem.mIntent();
             token = BRClientTransaction.get(client).mActivityToken();
+            if (token == null && launchItem._check_getActivityToken() != null) {
+                token = launchItem.getActivityToken();
+            }
+            if (token == null) {
+                token = launchItem.mActivityToken();
+            }
         } else {
             ActivityThreadActivityClientRecordContext clientRecordContext = BRActivityThreadActivityClientRecord.get(r);
             intent = clientRecordContext.intent();
@@ -169,13 +184,14 @@ public class HCallbackProxy implements IInjectHook, Handler.Callback {
                 return true;
             }
 
-            int taskId = BRIActivityManager.get(BRActivityManagerNative.get().getDefault()).getTaskForActivity(token, false);
+            int taskId = getTaskForActivitySafe(token);
             BlackBoxCore.getBActivityManager().onActivityCreated(taskId, token, stubRecord.mActivityRecord);
 
             if(BuildCompat.isTiramisu()){
                 LaunchActivityItemContext launchActivityItemContext = BRLaunchActivityItem.get(r);
                 launchActivityItemContext._set_mIntent(stubRecord.mTarget);
                 launchActivityItemContext._set_mInfo(activityInfo);
+                checkActivityClient();
             } else if (BuildCompat.isS()) {
                 Object record = BRActivityThread.get(BlackBoxCore.mainThread()).getLaunchingActivity(token);
                 ActivityThreadActivityClientRecordContext clientRecordContext = BRActivityThreadActivityClientRecord.get(record);
@@ -195,6 +211,57 @@ public class HCallbackProxy implements IInjectHook, Handler.Callback {
             }
         }
         return false;
+    }
+
+    private int getTaskForActivitySafe(IBinder token) {
+        if (token == null) {
+            return -1;
+        }
+        try {
+            if (BuildCompat.isS()) {
+                Object controller = top.niunaijun.blackbox.utils.Reflector
+                        .on("android.app.ActivityClient")
+                        .method("getActivityClientController")
+                        .call();
+                if (controller != null) {
+                    Integer res = top.niunaijun.blackbox.utils.Reflector
+                            .with(controller)
+                            .method("getTaskForActivity", IBinder.class, boolean.class)
+                            .call(token, false);
+                    if (res != null) {
+                        return res;
+                    }
+                }
+            }
+            if (BuildCompat.isQ()) {
+                Object atm = top.niunaijun.blackbox.utils.Reflector
+                        .on("android.app.ActivityTaskManager")
+                        .method("getService")
+                        .call();
+                if (atm != null) {
+                    Integer res = top.niunaijun.blackbox.utils.Reflector
+                            .with(atm)
+                            .method("getTaskForActivity", IBinder.class, boolean.class)
+                            .call(token, false);
+                    if (res != null) {
+                        return res;
+                    }
+                }
+            }
+            Object am = BRActivityManagerNative.get().getDefault();
+            if (am != null) {
+                Integer res = top.niunaijun.blackbox.utils.Reflector
+                        .with(am)
+                        .method("getTaskForActivity", IBinder.class, boolean.class)
+                        .call(token, false);
+                if (res != null) {
+                    return res;
+                }
+            }
+        } catch (Throwable e) {
+            Slog.w(TAG, "getTaskForActivitySafe failed", e);
+        }
+        return -1;
     }
 
     private boolean handleCreateService(Object data) {

@@ -57,16 +57,36 @@ public class IShortcutManagerProxy extends BinderInvocationStub {
         addMethodHook(new PkgMethodProxy("getManifestShortcuts"){
             @Override
             protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-                return ParceledListSliceCompat.create(new ArrayList<ShortcutInfo>());
+                Object result = ParceledListSliceCompat.create(new ArrayList<ShortcutInfo>());
+                return completeFutureIfVoid(method, args, result);
             }
         });
+    }
+
+    private static Object completeFutureIfVoid(Method method, Object[] args, Object value) {
+        if (method.getReturnType() == void.class) {
+            if (args != null) {
+                for (Object arg : args) {
+                    if (arg != null && "com.android.internal.infra.AndroidFuture".equals(arg.getClass().getName())) {
+                        try {
+                            top.niunaijun.blackbox.utils.Reflector.with(arg)
+                                    .method("complete", Object.class)
+                                    .call(value);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+        return value;
     }
 
     @ProxyMethod("requestPinShortcut")
     public static class RequestPinShortcut extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            return true;
+            return completeFutureIfVoid(method, args, true);
         }
     }
 
@@ -74,7 +94,7 @@ public class IShortcutManagerProxy extends BinderInvocationStub {
     public static class SetDynamicShortcuts extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            return true;
+            return completeFutureIfVoid(method, args, true);
         }
     }
 
@@ -82,7 +102,7 @@ public class IShortcutManagerProxy extends BinderInvocationStub {
     public static class AddDynamicShortcuts extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            return true;
+            return completeFutureIfVoid(method, args, true);
         }
     }
 
@@ -90,7 +110,7 @@ public class IShortcutManagerProxy extends BinderInvocationStub {
     public static class CreateShortcutResultIntent extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            return new Intent();
+            return completeFutureIfVoid(method, args, new Intent());
         }
     }
 
@@ -98,7 +118,7 @@ public class IShortcutManagerProxy extends BinderInvocationStub {
     public static class pushDynamicShortcut extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            return 0;
+            return completeFutureIfVoid(method, args, null);
         }
     }
 

@@ -51,7 +51,7 @@ HOOK_JNI(jboolean, createDirectory0, JNIEnv *env, jobject obj, jobject path) {
 }
 
 
-HOOK_JNI(jboolean, setLastModifiedTime0, JNIEnv *env, jobject obj, jobject file, jobject time) {
+HOOK_JNI(jboolean, setLastModifiedTime0, JNIEnv *env, jobject obj, jobject file, jlong time) {
     jobject redirect = IO::redirectPath(env, file);
     return orig_setLastModifiedTime0(env, obj, redirect, time);
 }
@@ -63,7 +63,7 @@ HOOK_JNI(jboolean, setReadOnly0, JNIEnv *env, jobject obj, jobject file) {
 }
 
 
-HOOK_JNI(jboolean, getSpace0, JNIEnv *env, jobject obj, jobject file, jint t) {
+HOOK_JNI(jlong, getSpace0, JNIEnv *env, jobject obj, jobject file, jint t) {
     jobject redirect = IO::redirectPath(env, file);
     return orig_getSpace0(env, obj, redirect, t);
 }
@@ -77,6 +77,13 @@ void UnixFileSystemHook::init(JNIEnv *env) {
                             (void *) new_canonicalize0, (void **) (&orig_canonicalize0), false);
     } catch (...) {
         ALOGD("UnixFileSystemHook: Failed to hook canonicalize0, continuing without it");
+    }
+
+    try {
+        JniHook::HookJniFun(env, className, "getBooleanAttributes0", "(Ljava/lang/String;)I",
+                            (void *) new_getBooleanAttributes0, (void **) (&orig_getBooleanAttributes0), false);
+    } catch (...) {
+        ALOGD("UnixFileSystemHook: Failed to hook getBooleanAttributes0, continuing without it");
     }
     
 

@@ -3,21 +3,61 @@
 
 
 #include "BinderHook.h"
-#include <IO.h>
 #include <BoxCore.h>
-#include "UnixFileSystemHook.h"
-#import "JniHook/JniHook.h"
+#include "JniHook/JniHook.h"
 
+static jint (*orig_getCallingUid_jni)(JNIEnv *env, jclass clazz) = nullptr;
+static jint (*orig_getCallingUid_critical)() = nullptr;
+static bool sIsCriticalNative = false;
 
-
-HOOK_JNI(jint, getCallingUid, JNIEnv *env, jobject obj) {
-    int orig = orig_getCallingUid(env, obj);
-    return BoxCore::getCallingUid(env, orig);
+static jint new_getCallingUid_jni(JNIEnv *env, jclass clazz) {
+    int orig = orig_getCallingUid_jni(env, clazz);
+    return BoxCore::resolveCallingUid(orig);
 }
 
+static jint new_getCallingUid_critical() {
+    int orig = orig_getCallingUid_critical();
+    return BoxCore::resolveCallingUid(orig);
+}
 
 void BinderHook::init(JNIEnv *env) {
     const char *clazz = "android/os/Binder";
-    JniHook::HookJniFun(env, clazz, "getCallingUid", "()I", (void *) new_getCallingUid,
-                        (void **) (&orig_getCallingUid), true);
+    sIsCriticalNative = BoxCore::getApiLevel() >= __ANDROID_API_Q__ ||
+                        JniHook::IsCriticalNative(env, clazz, "getCallingUid", "()I", true);
+    if (sIsCriticalNative) {
+        JniHook::HookJniFun(env, clazz, "getCallingUid", "()I", (void *) new_getCallingUid_critical,
+                            (void **) (&orig_getCallingUid_critical), true);
+    } else {
+        JniHook::HookJniFun(env, clazz, "getCallingUid", "()I", (void *) new_getCallingUid_jni,
+                            (void **) (&orig_getCallingUid_jni), true);
+    }
+}
+
+int BinderHook::callOrigGetCallingUid(JNIEnv *env) {
+    if (sIsCriticalNative && orig_getCallingUid_critical != nullptr) {
+        return orig_getCallingUid_critical();
+    }
+    if (!sIsCriticalNative && orig_getCallingUid_jni != nullptr) {
+        jclass binderClass = env->FindClass("android/os/Binder");
+        if (!binderClass) {
+            env->ExceptionClear();
+            return -1;
+        }
+        jint res = orig_getCallingUid_jni(env, binderClass);
+        env->DeleteLocalRef(binderClass);
+        return res;
+    }
+    jclass binderClass = env->FindClass("android/os/Binder");
+    if (!binderClass) {
+        env->ExceptionClear();
+        return -1;
+    }
+    jmethodID mid = env->GetStaticMethodID(binderClass, "getCallingUid", "()I");
+    jint res = mid ? env->CallStaticIntMethod(binderClass, mid) : -1;
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        res = -1;
+    }
+    env->DeleteLocalRef(binderClass);
+    return res;
 }

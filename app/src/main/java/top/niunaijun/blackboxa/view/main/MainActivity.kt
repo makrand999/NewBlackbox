@@ -14,10 +14,13 @@ import androidx.viewpager2.widget.ViewPager2
 import com.afollestad.materialdialogs.MaterialDialog
 import com.afollestad.materialdialogs.input.input
 import top.niunaijun.blackbox.BlackBoxCore
+import top.niunaijun.blackbox.bridge.BridgePolicy
 import top.niunaijun.blackboxa.R
 import top.niunaijun.blackboxa.app.App
 import top.niunaijun.blackboxa.app.AppManager
+import top.niunaijun.blackboxa.bridge.TransportService
 import top.niunaijun.blackboxa.databinding.ActivityMainBinding
+import top.niunaijun.blackboxa.update.AppUpdateUi
 import top.niunaijun.blackboxa.util.Resolution
 import top.niunaijun.blackboxa.util.inflate
 import top.niunaijun.blackboxa.view.apps.AppsFragment
@@ -50,6 +53,7 @@ class MainActivity : LoadingActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         try {
             super.onCreate(savedInstanceState)
+            AppUpdateUi(this, automatic = true)
 
             try {
                 BlackBoxCore.get().onBeforeMainActivityOnCreate(this)
@@ -73,6 +77,10 @@ class MainActivity : LoadingActivity() {
                 BlackBoxCore.get().onAfterMainActivityOnCreate(this)
             } catch (e: Exception) {
                 Log.e(TAG, "Error in onAfterMainActivityOnCreate: ${e.message}")
+            }
+
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                TransportService.startAuto(this)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Critical error in onCreate: ${e.message}")
@@ -281,7 +289,7 @@ class MainActivity : LoadingActivity() {
 
     private fun initViewPager() {
         try {
-            val userList = BlackBoxCore.get().users
+            val userList = BlackBoxCore.get().users.filterNot { BridgePolicy.isTestUser(it.id) }
             userList.forEach { fragmentList.add(AppsFragment.newInstance(it.id)) }
 
             currentUser = userList.firstOrNull()?.id ?: 0
@@ -343,7 +351,7 @@ class MainActivity : LoadingActivity() {
 
     fun scanUser() {
         try {
-            val userList = BlackBoxCore.get().users
+            val userList = BlackBoxCore.get().users.filterNot { BridgePolicy.isTestUser(it.id) }
 
             if (fragmentList.size == userList.size) {
                 fragmentList.add(AppsFragment.newInstance(fragmentList.size))

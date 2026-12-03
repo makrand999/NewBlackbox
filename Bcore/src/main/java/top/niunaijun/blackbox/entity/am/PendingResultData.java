@@ -58,6 +58,18 @@ public class PendingResultData implements Parcelable {
     }
 
     public BroadcastReceiver.PendingResult build() {
+        if (BuildCompat.isU()) {
+            try {
+                return top.niunaijun.blackbox.utils.Reflector.on(BroadcastReceiver.PendingResult.class)
+                        .constructor(int.class, String.class, android.os.Bundle.class, int.class,
+                                boolean.class, boolean.class, android.os.IBinder.class, int.class,
+                                int.class, boolean.class)
+                        .newInstance(mResultCode, mResultData, mResultExtras, mType,
+                                mOrderedHint, mInitialStickyHint, mToken, mSendingUser,
+                                mFlags, false);
+            } catch (Throwable ignored) {
+            }
+        }
         if (BuildCompat.isM()) {
             return BRBroadcastReceiverPendingResultM.get()._new(mResultCode, mResultData, mResultExtras, mType, mOrderedHint, mInitialStickyHint, mToken, mSendingUser, mFlags);
         } else {

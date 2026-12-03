@@ -47,6 +47,15 @@ cd NewBlackbox
 ./gradlew assembleRelease
 ```
 
+Install BlackBox 4.0.1 or later once to enable updates. BlackBox checks the Nginx
+`/apks/list/` index when opened and downloads newer builds from `/apks/`.
+On first use, allow BlackBox to install apps from this source in Android Settings, then confirm the
+update in Android’s installer. **Settings → Check for BlackBox updates** runs a check on demand.
+
+To publish an update, increment both `versionCode` and the numeric `versionName` in
+`build.gradle`. Sign with the same key as the installed app and publish the versioned universal
+APK under `/apks/`. Debug and release builds each look for their own build type.
+
 ## Integration
 
 To use BlackBox Core in your own project, add the AAR dependency:

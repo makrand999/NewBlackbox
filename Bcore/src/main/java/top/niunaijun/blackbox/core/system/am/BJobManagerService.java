@@ -57,7 +57,9 @@ public class BJobManagerService extends IBJobManagerService.Stub implements ISys
 
     @Override
     public JobRecord queryJobRecord(String processName, int jobId, int userId) throws RemoteException {
-        return mJobRecords.get(formatKey(processName, jobId));
+        synchronized (mJobRecords) {
+            return mJobRecords.get(formatKey(processName, userId, jobId));
+        }
     }
 
     public JobInfo scheduleJob(ProcessRecord processRecord, JobInfo info, ServiceInfo serviceInfo) {
@@ -65,7 +67,9 @@ public class BJobManagerService extends IBJobManagerService.Stub implements ISys
         jobRecord.mJobInfo = info;
         jobRecord.mServiceInfo = serviceInfo;
 
-        mJobRecords.put(formatKey(processRecord.processName, info.getId()), jobRecord);
+        synchronized (mJobRecords) {
+            mJobRecords.put(formatKey(processRecord.processName, processRecord.userId, info.getId()), jobRecord);
+        }
         BRJobInfo.get(info)._set_service(new ComponentName(BlackBoxCore.getHostPkg(), ProxyManifest.getProxyJobService(processRecord.bpid)));
         return info;
     }
@@ -73,21 +77,29 @@ public class BJobManagerService extends IBJobManagerService.Stub implements ISys
     @Override
     public void cancelAll(String processName, int userId) throws RemoteException {
         if (TextUtils.isEmpty(processName)) return;
-        for (String key : mJobRecords.keySet()) {
-            if (key.startsWith(processName + "_")) {
-                JobRecord jobRecord = mJobRecords.get(key);
-                
+        String prefix = processName + ":" + userId + ":";
+        synchronized (mJobRecords) {
+            java.util.Iterator<String> iterator = mJobRecords.keySet().iterator();
+            while (iterator.hasNext()) {
+                if (iterator.next().startsWith(prefix)) {
+                    iterator.remove();
+                }
             }
         }
     }
 
     @Override
     public int cancel(String processName, int jobId, int userId) throws RemoteException {
+        if (!TextUtils.isEmpty(processName)) {
+            synchronized (mJobRecords) {
+                mJobRecords.remove(formatKey(processName, userId, jobId));
+            }
+        }
         return jobId;
     }
 
-    private String formatKey(String processName, int jobId) {
-        return processName + "_" + jobId;
+    private String formatKey(String processName, int userId, int jobId) {
+        return processName + ":" + userId + ":" + jobId;
     }
 
     @Override

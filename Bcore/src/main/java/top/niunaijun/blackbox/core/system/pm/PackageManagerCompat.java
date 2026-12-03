@@ -13,10 +13,12 @@ import android.content.pm.PackageParser;
 import android.content.pm.PermissionInfo;
 import android.content.pm.ProviderInfo;
 import android.content.pm.ServiceInfo;
+import android.content.pm.Signature;
 import android.content.res.AssetManager;
 import android.content.res.Resources;
 import android.os.Build;
 
+import java.io.File;
 import java.util.HashSet;
 import java.util.Set;
 
@@ -31,6 +33,7 @@ import top.niunaijun.blackbox.core.env.BEnvironment;
 import top.niunaijun.blackbox.entity.pm.InstallOption;
 import top.niunaijun.blackbox.utils.ArrayUtils;
 import top.niunaijun.blackbox.utils.FileUtils;
+import top.niunaijun.blackbox.utils.Reflector;
 import top.niunaijun.blackbox.utils.compat.BuildCompat;
 
 
@@ -123,14 +126,8 @@ public class PackageManagerCompat {
                 final ServiceInfo[] res = new ServiceInfo[N];
                 for (int i = 0; i < N; i++) {
                     final BPackage.Service s = p.services.get(i);
-                    
                     ServiceInfo serviceInfo = generateServiceInfo(s, flags, state, userId);
-                    if(serviceInfo == null) continue;
-                    if ((flags & PackageManager.GET_META_DATA) != 0) {
-                        if(serviceInfo.metaData != null){
-                            res[num++] = serviceInfo;
-                        }
-                    }else{
+                    if (serviceInfo != null) {
                         res[num++] = serviceInfo;
                     }
                 }
@@ -181,11 +178,7 @@ public class PackageManagerCompat {
                 for (int i = 0; i < N; i++) {
                     final String perm = p.requestedPermissions.get(i);
                     pi.requestedPermissions[i] = perm;
-                    
-
-
-
-
+                    pi.requestedPermissionsFlags[i] = PackageInfo.REQUESTED_PERMISSION_GRANTED;
                 }
             }
         }
@@ -204,9 +197,36 @@ public class PackageManagerCompat {
         if (BuildCompat.isPie()) {
             if ((flags & PackageManager.GET_SIGNING_CERTIFICATES) != 0) {
                 if (base == null) {
-                    PackageParser.SigningDetails signingDetails = PackageParser.SigningDetails.UNKNOWN;
-                    BRPackageParserSigningDetails.get(signingDetails)._set_signatures(p.mSigningDetails.signatures);
-                    pi.signingInfo = BRSigningInfo.get()._new(signingDetails);
+                    Signature[] sigs = p.mSigningDetails != null ? p.mSigningDetails.signatures : p.mSignatures;
+                    PackageParser.SigningDetails signingDetails = null;
+                    try {
+                        signingDetails = Reflector.on(PackageParser.SigningDetails.class)
+                                .constructor()
+                                .newInstance();
+                    } catch (Throwable ignored) {
+                    }
+                    if (signingDetails == null && sigs != null) {
+                        try {
+                            signingDetails = Reflector.on(PackageParser.SigningDetails.class)
+                                    .constructor(Signature[].class, int.class)
+                                    .newInstance(sigs, 1);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (signingDetails == null && PackageParser.SigningDetails.UNKNOWN != null) {
+                        try {
+                            signingDetails = Reflector.on(PackageParser.SigningDetails.class)
+                                    .constructor(PackageParser.SigningDetails.class)
+                                    .newInstance(PackageParser.SigningDetails.UNKNOWN);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (signingDetails != null) {
+                        if (sigs != null) {
+                            BRPackageParserSigningDetails.get(signingDetails)._set_signatures(sigs);
+                        }
+                        pi.signingInfo = BRSigningInfo.get()._new(signingDetails);
+                    }
                 } else {
                     pi.signingInfo = base.signingInfo;
                 }
@@ -282,12 +302,6 @@ public class PackageManagerCompat {
         if (!checkUseInstalledOrHidden(flags, state, p.applicationInfo)) {
             return null;
         }
-        ApplicationInfo baseApplication;
-        try {
-            baseApplication = BlackBoxCore.getPackageManager().getApplicationInfo(BlackBoxCore.getHostPkg(), flags);
-        } catch (Exception e) {
-            return null;
-        }
         String sourceDir = p.baseCodePath;
         if (p.applicationInfo == null) {
             p.applicationInfo = BlackBoxCore.getPackageManager()
@@ -301,16 +315,28 @@ public class PackageManagerCompat {
         if (!p.installOption.isFlag(InstallOption.FLAG_SYSTEM)) {
             ai.nativeLibraryDir = BEnvironment.getAppLibDir(ai.packageName).getAbsolutePath();
         }
-        ai.processName = BPackageManagerService.fixProcessName(p.packageName, ai.packageName);
+        ai.processName = BPackageManagerService.fixProcessName(p.packageName, ai.processName);
         ai.publicSourceDir = sourceDir;
         ai.sourceDir = sourceDir;
         ai.uid = p.mExtras.appId;
 
+        if (p.splitCodePaths != null && p.splitCodePaths.length > 0) {
+            if (BuildCompat.isL()) {
+                BRApplicationInfoL.get(ai)._set_splitSourceDirs(p.splitCodePaths);
+                BRApplicationInfoL.get(ai)._set_splitPublicSourceDirs(p.splitCodePaths);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ai.splitNames = p.splitNames;
+            }
+        }
 
         if (BuildCompat.isL()) {
             BRApplicationInfoL.get(ai)._set_primaryCpuAbi(Build.CPU_ABI);
-            BRApplicationInfoL.get(ai)._set_scanPublicSourceDir(BRApplicationInfoL.get(baseApplication).scanPublicSourceDir());
-            BRApplicationInfoL.get(ai)._set_scanSourceDir(BRApplicationInfoL.get(baseApplication).scanSourceDir());
+            String scanDir = p.installOption != null && p.installOption.isFlag(InstallOption.FLAG_SYSTEM) && sourceDir != null
+                    ? new File(sourceDir).getParent()
+                    : BEnvironment.getAppDir(p.packageName).getAbsolutePath();
+            BRApplicationInfoL.get(ai)._set_scanPublicSourceDir(scanDir);
+            BRApplicationInfoL.get(ai)._set_scanSourceDir(scanDir);
         }
         if (BuildCompat.isN()) {
             ai.deviceProtectedDataDir = BEnvironment.getDeDataDir(p.packageName, userId).getAbsolutePath();
@@ -369,6 +395,13 @@ public class PackageManagerCompat {
         if (ps != null) {
             AssetManager assets = BRAssetManager.get()._new();
             BRAssetManager.get(assets).addAssetPath(ps.pkg.baseCodePath);
+            if (ps.pkg.splitCodePaths != null) {
+                for (String splitPath : ps.pkg.splitCodePaths) {
+                    if (splitPath != null) {
+                        BRAssetManager.get(assets).addAssetPath(splitPath);
+                    }
+                }
+            }
             Resources hostRes = context.getResources();
             return new Resources(assets, hostRes.getDisplayMetrics(), hostRes.getConfiguration());
         }

@@ -3,6 +3,7 @@ package top.niunaijun.blackbox.core;
 
 // Declare any non-default types here with import statements
 
+import android.os.Bundle;
 import android.os.IBinder;
 import android.content.ComponentName;
 import android.content.Intent;
@@ -13,6 +14,7 @@ import top.niunaijun.blackbox.entity.am.ReceiverData;
 
 interface IBActivityThread {
     IBinder getActivityThread();
+    Bundle bridgeUi(in Bundle request);
     void bindApplication();
     void restartJobService(String selfId);
     IBinder acquireContentProviderClient(in ProviderInfo providerInfo);

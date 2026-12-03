@@ -10,29 +10,71 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.Collections;
 import java.util.Enumeration;
+import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
+import top.niunaijun.blackbox.BlackBoxCore;
 
 
 public class NativeUtils {
     public static final String TAG = "VirtualM";
 
     public static void copyNativeLib(File apk, File nativeLibDir) throws Exception {
+        if (apk == null) {
+            return;
+        }
+        copyNativeLib(Collections.singletonList(apk), nativeLibDir);
+    }
+
+    public static void copyNativeLib(List<File> apks, File nativeLibDir) throws Exception {
+        if (apks == null || apks.isEmpty()) {
+            return;
+        }
         long startTime = System.currentTimeMillis();
         if (!nativeLibDir.exists()) {
             nativeLibDir.mkdirs();
         }
-        try (ZipFile zipfile = new ZipFile(apk.getAbsolutePath())) {
-            if (findAndCopyNativeLib(zipfile, Build.CPU_ABI, nativeLibDir)) {
-                return;
+        String[] candidateAbis = getCandidateAbis();
+        try {
+            for (File apk : apks) {
+                if (apk == null || !apk.exists() || !apk.isFile()) {
+                    continue;
+                }
+                try (ZipFile zipfile = new ZipFile(apk.getAbsolutePath())) {
+                    boolean copied = false;
+                    for (String abi : candidateAbis) {
+                        if (findAndCopyNativeLib(zipfile, abi, nativeLibDir)) {
+                            copied = true;
+                            break;
+                        }
+                    }
+                    if (!copied) {
+                        findAndCopyNativeLib(zipfile, "armeabi", nativeLibDir);
+                    }
+                }
             }
-
-            findAndCopyNativeLib(zipfile, "armeabi", nativeLibDir);
         } finally {
             Log.d(TAG, "Done! +" + (System.currentTimeMillis() - startTime) + "ms");
         }
+    }
+
+    private static String[] getCandidateAbis() {
+        boolean is64Bit = BlackBoxCore.is64Bit();
+        String[] primary = is64Bit ? Build.SUPPORTED_64_BIT_ABIS : Build.SUPPORTED_32_BIT_ABIS;
+        if (primary != null && primary.length > 0) {
+            return primary;
+        }
+        if (Build.CPU_ABI != null && !Build.CPU_ABI.isEmpty()) {
+            return is64Bit
+                    ? new String[]{Build.CPU_ABI, "arm64-v8a", "x86_64"}
+                    : new String[]{Build.CPU_ABI, "armeabi-v7a", "armeabi", "x86"};
+        }
+        return is64Bit
+                ? new String[]{"arm64-v8a", "x86_64"}
+                : new String[]{"armeabi-v7a", "armeabi", "x86"};
     }
 
 

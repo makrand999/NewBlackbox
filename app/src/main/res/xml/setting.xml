@@ -5,13 +5,9 @@
 
 
     <PreferenceCategory app:title="@string/other">
-
         <Preference
-                android:key="gms_manager"
-                android:title="@string/gms_manager"
-                android:summary="@string/jump_gms"/>
-
-
+                app:key="check_app_update"
+                app:title="@string/update_check_now" />
 
         <SwitchPreferenceCompat
                 app:key="root_hide"
@@ -30,6 +26,10 @@
                 app:key="disable_flag_secure"
                 app:title="@string/disable_flag_secure"
                 app:summary="@string/disable_flag_secure_summary" />
+
+        <Preference
+                app:key="test_runner"
+                app:title="@string/test_runner" />
 
         <Preference
                 android:key="send_logs"

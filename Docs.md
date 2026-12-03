@@ -20,7 +20,7 @@ BlackBox is a comprehensive Android virtualization solution that creates isolate
 
 - **App Installation & Management**: Robust app installation with cloning prevention
 - **WebView Support**: Complete WebView compatibility for browsers and web apps
-- **Google Services**: Enhanced Google account and GMS integration
+- **Google Services**: Uses the device’s installed Google Play Store and Play services
 - **Background Jobs**: WorkManager and JobScheduler compatibility
 - **UID Management**: Smart UID spoofing for system compatibility
 - **Crash Prevention**: Comprehensive error handling and recovery
@@ -188,45 +188,7 @@ settings.setDatabaseEnabled(true);
 
 ## Google Services Integration
 
-### Google Account Management
-
-#### Automatic Account Handling
-```java
-// Google accounts are automatically managed:
-// - Mock Google accounts for virtual environment
-// - Authentication token handling
-// - Account synchronization
-```
-
-#### Custom Account Configuration
-```java
-// Add custom Google accounts
-AccountManager accountManager = AccountManager.get(context);
-Account account = new Account("user@gmail.com", "com.google");
-accountManager.addAccountExplicitly(account, "password", null);
-
-// Configure account sync
-ContentResolver.setSyncAutomatically(account, "com.google", true);
-```
-
-### Google Play Services
-
-#### GMS Compatibility
-```java
-// Google Play Services automatically:
-// - Returns mock package info
-// - Handles authentication requests
-// - Provides fallback implementations
-```
-
-#### Custom GMS Configuration
-```java
-// Override GMS behavior if needed
-GmsProxy.setCustomGmsInfo("com.example.gms", customInfo);
-
-// Configure GMS permissions
-GmsProxy.setGmsPermission("com.example.gms", permission, true);
-```
+BlackBox sends requests for the Google Play Store, Google Play services, and Google Services Framework to the versions installed on the device. The Play Store runs in the Android profile that hosts BlackBox and uses its existing session. Android and Google Play still decide which services a cloned app can access.
 
 ---
 
@@ -350,13 +312,8 @@ adb logcat | grep "BlackBox"
 ```
 
 #### Google Services Problems
-```bash
-# GMS troubleshooting:
-# 1. Check GMS proxy status
-# 2. Verify account configuration
-# 3. Clear GMS cache
-# 4. Reinstall GMS components
-```
+
+Check that the Play Store opens in the Android profile that hosts BlackBox and that Play services is enabled. If the app works when installed directly but fails as a clone, check the device logs for the error returned by Google Play.
 
 ### Debug Mode
 
@@ -370,19 +327,18 @@ Slog.setLogLevel(Slog.LEVEL_DEBUG);
 
 // Enable specific debug features
 BlackBoxCore.enableDebugFeature("webview", true);
-BlackBoxCore.enableDebugFeature("gms", true);
 ```
 
 #### Log Analysis
 ```bash
 # Filter BlackBox logs
-adb logcat | grep "BlackBox\|WebView\|GmsProxy\|WorkManager"
+adb logcat | grep "BlackBox\|WebView\|WorkManager"
 
 # Save logs to file
 adb logcat > blackbox_logs.txt
 
 # Analyze specific components
-adb logcat | grep "JobServiceStub\|WebViewProxy\|GoogleAccountManagerProxy"
+adb logcat | grep "JobServiceStub\|WebViewProxy"
 ```
 
 ---
@@ -437,14 +393,6 @@ WorkManagerProxy.cancelWork(workId);
 List<WorkInfo> workInfos = WorkManagerProxy.getWorkInfos();
 ```
 
-#### GoogleAccountManagerProxy
-```java
-// Google account management
-Account[] accounts = GoogleAccountManagerProxy.getAccounts();
-String token = GoogleAccountManagerProxy.getAuthToken(account, authTokenType);
-boolean success = GoogleAccountManagerProxy.addAccount(account, password, extras);
-```
-
 ---
 
 ## Frequently Asked Questions
@@ -478,11 +426,7 @@ boolean success = GoogleAccountManagerProxy.addAccount(account, password, extras
 - Error messages for blocked installations
 
 ### Q: What if Google services don't work?
-**A**: The new GMS system provides:
-- Mock Google Play Services
-- Account authentication fallbacks
-- Token management
-- Service compatibility layers
+**A**: Check that the Play Store and Play services work in the Android profile that hosts BlackBox. Apps that require a Play-recognized installation may need to run directly on Android.
 
 ---
 

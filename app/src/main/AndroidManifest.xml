@@ -12,6 +12,12 @@
         android:maxSdkVersion="29" />
 
 
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
     <application
         android:name=".app.App"
         android:allowBackup="true"
@@ -21,13 +27,43 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.BlackBox"
-        android:enableOnBackInvokedCallback="true"
+        android:enableOnBackInvokedCallback="false"
         tools:targetApi="n">
+        <provider
+            android:name=".update.UpdateFileProvider"
+            android:authorities="${applicationId}.updates"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/update_paths" />
+        </provider>
         <activity
             android:name=".view.fake.FollowMyLocationOverlay"
             android:exported="false" />
         <activity android:name=".view.setting.SettingActivity" />
-        <activity android:name=".view.gms.GmsManagerActivity" />
+        <activity android:name=".bridge.BridgeRunnerActivity" android:exported="false" />
+        <activity android:name=".bridge.EnrollmentActivity" android:exported="false" />
+        <service
+            android:name=".bridge.TransportService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Operator-started remote testing of APKs in BlackBox" />
+        </service>
+        <service
+            android:name="top.niunaijun.blackbox.bridge.BridgeBrokerService"
+            android:exported="false"
+            android:process="@string/black_box_service_name" />
+        <receiver
+            android:name=".bridge.BridgeBootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
         <activity
             android:name=".view.main.WelcomeActivity"
             android:exported="true"

@@ -83,7 +83,6 @@ public class IPackageManagerProxy extends BinderInvocationStub {
         addMethodHook(new CheckSelfPermission());
         addMethodHook(new ShouldShowRequestPermissionRationale());
         addMethodHook(new RequestPermissions());
-        addMethodHook(new DisableIconLoading());
         addMethodHook(new SetSplashScreenTheme());
         addMethodHook(new XiaomiSecurityBypass());
     }
@@ -132,18 +131,25 @@ public class IPackageManagerProxy extends BinderInvocationStub {
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             String packageName = (String) args[0];
             int flags = MethodParameterUtils.toInt(args[1]);
-            
-            
-            if ("com.android.vending".equals(packageName)) {
-                return createFakeGooglePlayServicesPackageInfo();
-            }
-            
+
             PackageInfo packageInfo = BlackBoxCore.getBPackageManager().getPackageInfo(packageName, flags, BlackBoxCore.getUserId());
             if (packageInfo != null) {
-                
+                boolean bridgePermPolicy = top.niunaijun.blackbox.bridge.BridgePolicy.isTestUser(BActivityThread.getUserId())
+                        && top.niunaijun.blackbox.bridge.GuestBridgePlugins.hasPermissionPolicy();
                 if (packageInfo.requestedPermissions != null && packageInfo.requestedPermissionsFlags != null) {
                     for (int i = 0; i < packageInfo.requestedPermissions.length; i++) {
                         String perm = packageInfo.requestedPermissions[i];
+                        if (bridgePermPolicy) {
+                            Integer override = top.niunaijun.blackbox.bridge.GuestBridgePlugins.checkPermissionOverride(perm);
+                            if (override != null) {
+                                if (override == PackageManager.PERMISSION_GRANTED) {
+                                    packageInfo.requestedPermissionsFlags[i] |= PackageInfo.REQUESTED_PERMISSION_GRANTED;
+                                } else {
+                                    packageInfo.requestedPermissionsFlags[i] &= ~PackageInfo.REQUESTED_PERMISSION_GRANTED;
+                                }
+                                continue;
+                            }
+                        }
                         if (perm != null && (perm.equals(android.Manifest.permission.RECORD_AUDIO)
                                 || perm.equals("android.permission.FOREGROUND_SERVICE_MICROPHONE")
                                 || perm.equals(android.Manifest.permission.MODIFY_AUDIO_SETTINGS)
@@ -158,23 +164,6 @@ public class IPackageManagerProxy extends BinderInvocationStub {
                 return method.invoke(who, args);
             }
             return null;
-        }
-        
-        private PackageInfo createFakeGooglePlayServicesPackageInfo() {
-            PackageInfo packageInfo = new PackageInfo();
-            packageInfo.packageName = "com.android.vending";
-            packageInfo.versionName = "33.8.16-21";
-            packageInfo.versionCode = 83381621;
-            
-            ApplicationInfo appInfo = new ApplicationInfo();
-            appInfo.packageName = "com.android.vending";
-            appInfo.name = "Google Play Store";
-            appInfo.flags = ApplicationInfo.FLAG_SYSTEM;
-            appInfo.uid = 10001; 
-            packageInfo.applicationInfo = appInfo;
-            
-            Slog.d(TAG, "GetPackageInfo: Providing fake Google Play Services info");
-            return packageInfo;
         }
     }
 
@@ -311,8 +300,12 @@ public class IPackageManagerProxy extends BinderInvocationStub {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             Intent intent = MethodParameterUtils.getFirstParam(args, Intent.class);
+            if (AppSystemEnv.targetsHostGooglePackage(intent)) {
+                return method.invoke(who, args);
+            }
             String type = MethodParameterUtils.getFirstParam(args, String.class);
-            Integer flags = MethodParameterUtils.getFirstParam(args, Integer.class);
+            int flagsIndex = MethodParameterUtils.getIndex(args, Number.class);
+            int flags = flagsIndex != -1 ? MethodParameterUtils.toInt(args[flagsIndex]) : 0;
             List<ResolveInfo> resolves = BlackBoxCore.getBPackageManager().queryBroadcastReceivers(intent, flags, type, BActivityThread.getUserId());
             Slog.d(TAG, "queryIntentReceivers: " + resolves);
 
@@ -353,23 +346,18 @@ public class IPackageManagerProxy extends BinderInvocationStub {
     public static class GetPackagesForUid extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            int uid = (Integer) args[0];
-            if (uid == BlackBoxCore.getHostUid()) {
-                args[0] = BActivityThread.getBUid();
-                uid = (int) args[0];
+            int origUid = (Integer) args[0];
+            int queryUid = (origUid == BlackBoxCore.getHostUid()) ? BActivityThread.getBUid() : origUid;
+            String[] packagesForUid = BlackBoxCore.getBPackageManager().getPackagesForUid(queryUid);
+            Slog.d(TAG, queryUid + " , " + BActivityThread.getAppProcessName() + " GetPackagesForUid: " + Arrays.toString(packagesForUid));
+            if (packagesForUid != null && packagesForUid.length > 0) {
+                return packagesForUid;
             }
-            String[] packagesForUid = BlackBoxCore.getBPackageManager().getPackagesForUid(uid);
-            Slog.d(TAG, args[0] + " , " + BActivityThread.getAppProcessName() + " GetPackagesForUid: " + Arrays.toString(packagesForUid));
-            return packagesForUid;
-        }
-    }
-
-    @ProxyMethod("getInstallerPackageName")
-    public static class GetInstallerPackageName extends MethodHook {
-        @Override
-        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            
-            return "com.android.vending";
+            if (origUid == BlackBoxCore.getHostUid()) {
+                String appPkg = BActivityThread.getAppPackageName();
+                return appPkg != null ? new String[]{appPkg} : null;
+            }
+            return method.invoke(who, args);
         }
     }
 
@@ -414,6 +402,10 @@ public class IPackageManagerProxy extends BinderInvocationStub {
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             String permission = (String) args[0];
             String packageName = (String) args[1];
+            Integer bridgeOverride = top.niunaijun.blackbox.bridge.GuestBridgePlugins.checkPermissionOverride(permission);
+            if (bridgeOverride != null) {
+                return bridgeOverride;
+            }
             
             
             if (isAudioPermission(permission)) {
@@ -444,6 +436,10 @@ public class IPackageManagerProxy extends BinderInvocationStub {
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             String permission = (String) args[0];
             String packageName = (String) args[1];
+            Integer bridgeOverride = top.niunaijun.blackbox.bridge.GuestBridgePlugins.checkPermissionOverride(permission);
+            if (bridgeOverride != null) {
+                return bridgeOverride;
+            }
             
             
             if (isAudioPermission(permission)) {
@@ -474,6 +470,9 @@ public class IPackageManagerProxy extends BinderInvocationStub {
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             String permission = (String) args[0];
             String packageName = (String) args[1];
+            if (top.niunaijun.blackbox.bridge.GuestBridgePlugins.checkPermissionOverride(permission) != null) {
+                return false;
+            }
             
             
             if (isAudioPermission(permission)) {
@@ -512,16 +511,6 @@ public class IPackageManagerProxy extends BinderInvocationStub {
             }
             
             return method.invoke(who, args);
-        }
-    }
-
-    @ProxyMethod("getDrawable")
-    public static class DisableIconLoading extends MethodHook {
-        @Override
-        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            
-            Slog.d(TAG, "Blocking icon loading to prevent resource errors");
-            return null; 
         }
     }
 

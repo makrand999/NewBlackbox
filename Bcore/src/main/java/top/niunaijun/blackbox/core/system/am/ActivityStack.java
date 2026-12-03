@@ -28,6 +28,7 @@ import java.util.UUID;
 
 import black.android.app.BRActivityManagerNative;
 import black.android.app.BRIActivityManager;
+import black.android.app.BRIActivityManagerR;
 import black.com.android.internal.BRRstyleable;
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.core.system.BProcessManagerService;
@@ -40,6 +41,7 @@ import top.niunaijun.blackbox.proxy.record.ProxyActivityRecord;
 import top.niunaijun.blackbox.utils.ComponentUtils;
 import top.niunaijun.blackbox.utils.Slog;
 import top.niunaijun.blackbox.utils.compat.ActivityManagerCompat;
+import top.niunaijun.blackbox.utils.compat.BuildCompat;
 
 import static android.content.pm.PackageManager.GET_ACTIVITIES;
 
@@ -312,8 +314,17 @@ public class ActivityStack {
             flags &= ~ActivityManagerCompat.START_FLAG_NATIVE_DEBUGGING;
             flags &= ~ActivityManagerCompat.START_FLAG_TRACK_ALLOCATION;
 
-            BRIActivityManager.get(BRActivityManagerNative.get().getDefault()).startActivity(appThread, BlackBoxCore.getHostPkg(), intent,
-                    resolvedType, resultTo, resultWho, requestCode, flags, null, options);
+            Integer result;
+            if (BuildCompat.isR()) {
+                result = BRIActivityManagerR.get(BRActivityManagerNative.get().getDefault()).startActivity(
+                        appThread, BlackBoxCore.getHostPkg(), null, intent,
+                        resolvedType, resultTo, resultWho, requestCode, flags, null, options);
+            } else {
+                result = BRIActivityManager.get(BRActivityManagerNative.get().getDefault()).startActivity(
+                        appThread, BlackBoxCore.getHostPkg(), intent,
+                        resolvedType, resultTo, resultWho, requestCode, flags, null, options);
+            }
+            return result != null ? result : 0;
         } catch (Throwable e) {
             e.printStackTrace();
         }

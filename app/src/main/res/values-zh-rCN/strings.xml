@@ -56,11 +56,4 @@
     <string name="uninstall_module_toast">Xposed模块请在管理界面卸载</string>
     <string name="other">其它</string>
     <string name="daemon_enable">开启守护进程</string>
-    <string name="gms_manager">GMS管理</string>
-    <string name="jump_gms">跳转到GMS管理界面</string>
-    <string name="enable_gms">开启服务</string>
-    <string name="enable_gms_hint">开启Google服务，可以让Youtube等强依赖Google Play Services的软件能正常运行。</string>
-    <string name="disable_gms">关闭服务</string>
-    <string name="disable_gms_hint">是否清除当前Google服务环境？Google服务数据将被清空。</string>
-    <string name="no_gms">当前手机没有Google服务环境。</string>
 </resources>

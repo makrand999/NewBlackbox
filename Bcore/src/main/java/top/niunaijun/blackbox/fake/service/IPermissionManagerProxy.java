@@ -2,14 +2,18 @@ package top.niunaijun.blackbox.fake.service;
 
 import android.content.pm.PackageManager;
 
+import java.lang.reflect.Method;
+
 import black.android.app.BRActivityThread;
 import black.android.app.BRContextImpl;
 import black.android.os.BRServiceManager;
 import black.android.permission.BRIPermissionManagerStub;
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.fake.hook.BinderInvocationStub;
+import top.niunaijun.blackbox.fake.hook.MethodHook;
 import top.niunaijun.blackbox.fake.service.base.PkgMethodProxy;
 import top.niunaijun.blackbox.fake.service.base.ValueMethodProxy;
+import top.niunaijun.blackbox.utils.MethodParameterUtils;
 import top.niunaijun.blackbox.utils.Reflector;
 import top.niunaijun.blackbox.utils.compat.BuildCompat;
 
@@ -46,12 +50,62 @@ public class IPermissionManagerProxy extends BinderInvocationStub {
         addMethodHook(new ValueMethodProxy("addOnPermissionsChangeListener", 0));
         addMethodHook(new ValueMethodProxy("removeOnPermissionsChangeListener", 0));
         addMethodHook(new ValueMethodProxy("checkDeviceIdentifierAccess", false));
-        addMethodHook(new PkgMethodProxy("shouldShowRequestPermissionRationale"));
+        addMethodHook(new CheckPermissionHook("checkPermission", true));
+        addMethodHook(new CheckPermissionHook("checkUidPermission", false));
+        addMethodHook(new MethodHook() {
+            @Override
+            protected String getMethodName() {
+                return "shouldShowRequestPermissionRationale";
+            }
+
+            @Override
+            protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+                if (top.niunaijun.blackbox.bridge.GuestBridgePlugins.hasPermissionPolicy() && args != null) {
+                    for (Object arg : args) {
+                        if (arg instanceof String
+                                && top.niunaijun.blackbox.bridge.GuestBridgePlugins.checkPermissionOverride((String) arg) != null) {
+                            return false;
+                        }
+                    }
+                }
+                MethodParameterUtils.replaceFirstAppPkg(args);
+                return method.invoke(who, args);
+            }
+        });
         if (BuildCompat.isOreo()) {
             addMethodHook(new ValueMethodProxy("notifyDexLoad", 0));
             addMethodHook(new ValueMethodProxy("notifyPackageUse", 0));
             addMethodHook(new ValueMethodProxy("setInstantAppCookie", false));
             addMethodHook(new ValueMethodProxy("isInstantApp", false));
+        }
+    }
+
+    private static final class CheckPermissionHook extends MethodHook {
+        private final String methodName;
+        private final boolean replacePkg;
+
+        CheckPermissionHook(String methodName, boolean replacePkg) {
+            this.methodName = methodName;
+            this.replacePkg = replacePkg;
+        }
+
+        @Override
+        protected String getMethodName() {
+            return methodName;
+        }
+
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            if (args != null && args.length > 0 && args[0] instanceof String) {
+                Integer override = top.niunaijun.blackbox.bridge.GuestBridgePlugins.checkPermissionOverride((String) args[0]);
+                if (override != null) {
+                    return override;
+                }
+            }
+            if (replacePkg) {
+                MethodParameterUtils.replaceFirstAppPkg(args);
+            }
+            return method.invoke(who, args);
         }
     }
 

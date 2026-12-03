@@ -1,6 +1,7 @@
 package top.niunaijun.blackbox.core;
 
 
+import android.os.Binder;
 import android.os.Process;
 import android.util.Log;
 
@@ -20,6 +21,7 @@ import top.niunaijun.blackbox.utils.Slog;
 
 public class NativeCore {
     public static final String TAG = "NativeCore";
+    private static final ThreadLocal<Boolean> useKernelBinderUid = new ThreadLocal<>();
 
     static {
 
@@ -38,9 +40,31 @@ public class NativeCore {
     
     public static native boolean disableResourceLoading();
 
+    public static native void updateBinderUidConfig(int hostUid, int virtualUid, boolean useKernelUid);
+
+    private static native int nativeGetKernelCallingUid();
+
+
+    // Bridge authorization compares Android app UIDs even inside a virtual guest.
+    public static int getKernelBinderUid() {
+        try {
+            int uid = nativeGetKernelCallingUid();
+            if (uid >= 0) {
+                return uid;
+            }
+        } catch (Throwable ignored) {
+        }
+        useKernelBinderUid.set(Boolean.TRUE);
+        try {
+            return Binder.getCallingUid();
+        } finally {
+            useKernelBinderUid.remove();
+        }
+    }
 
     @Keep
     public static int getCallingUid(int origCallingUid) {
+        if (Boolean.TRUE.equals(useKernelBinderUid.get())) return origCallingUid;
         try {
             
             if (origCallingUid > 0 && origCallingUid < Process.FIRST_APPLICATION_UID)

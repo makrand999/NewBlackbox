@@ -9,7 +9,11 @@ import android.app.NotificationManager;
 import android.content.Context;
 import android.os.Binder;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.RemoteException;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -171,12 +175,15 @@ public class BNotificationManagerService extends IBNotificationManagerService.St
         ProcessRecord processByPid = BProcessManagerService.get().findProcessByPid(Binder.getCallingPid());
         if (processByPid == null)
             return;
-        int notificationId = getNotificationId(userId, id, processByPid.getPackageName());
+        String pkg = processByPid.getPackageName();
+        int notificationId = getNotificationId(userId, id, pkg);
+        String originalChannelId = null;
 
         if (BuildCompat.isOreo()) {
             NotificationOContext notificationOContext = BRNotificationO.get(notification);
             
             if (notificationOContext._check_mChannelId() != null) {
+                originalChannelId = getRealChannelId(notificationOContext.mChannelId());
                 String blackChannelId = getBlackChannelId(notificationOContext.mChannelId(), userId);
                 notificationOContext._set_mChannelId(blackChannelId);
             }
@@ -186,10 +193,11 @@ public class BNotificationManagerService extends IBNotificationManagerService.St
                 notificationOContext._set_mGroupKey(blackGroupId);
             }
         }
-        NotificationRecord notificationRecord = getNotificationRecord(processByPid.getPackageName(), userId);
+        NotificationRecord notificationRecord = getNotificationRecord(pkg, userId);
         synchronized (notificationRecord.mIds) {
             notificationRecord.mIds.add(notificationId);
         }
+        recordNotification(notificationRecord, id, tag, originalChannelId, notification);
         mRealNotificationManager.notify(notificationId, notification);
     }
 
@@ -204,6 +212,98 @@ public class BNotificationManagerService extends IBNotificationManagerService.St
         NotificationRecord notificationRecord = getNotificationRecord(processByPid.getPackageName(), userId);
         synchronized (notificationRecord.mIds) {
             notificationRecord.mIds.remove(notificationId);
+        }
+        synchronized (notificationRecord.mHistory) {
+            for (NotificationRecord.RecordedNotification entry : notificationRecord.mHistory) {
+                if (entry.id == id && (tag == null ? entry.tag == null : tag.equals(entry.tag))) {
+                    entry.active = false;
+                }
+            }
+        }
+    }
+
+    private void recordNotification(NotificationRecord record, int id, String tag, String channelId,
+                                    Notification notification) {
+        if (notification == null) return;
+        Bundle extras = notification.extras;
+        String title = boundedExtra(extras, Notification.EXTRA_TITLE, 256);
+        String text = boundedExtra(extras, Notification.EXTRA_TEXT, 512);
+        String bigText = boundedExtra(extras, Notification.EXTRA_BIG_TEXT, 1024);
+        String subText = boundedExtra(extras, Notification.EXTRA_SUB_TEXT, 256);
+        List<String> actions = new ArrayList<>();
+        if (notification.actions != null) {
+            for (Notification.Action action : notification.actions) {
+                if (action != null && action.title != null) {
+                    String s = action.title.toString();
+                    actions.add(s.length() > 120 ? s.substring(0, 120) : s);
+                }
+            }
+        }
+        synchronized (record.mHistory) {
+            for (NotificationRecord.RecordedNotification entry : record.mHistory) {
+                if (entry.id == id && (tag == null ? entry.tag == null : tag.equals(entry.tag))) {
+                    entry.active = false;
+                }
+            }
+            while (record.mHistory.size() >= NotificationRecord.MAX_RECORDED) {
+                record.mHistory.removeFirst();
+            }
+            record.mHistory.addLast(new NotificationRecord.RecordedNotification(
+                    ++record.mNextSequence,
+                    id,
+                    tag,
+                    channelId,
+                    System.currentTimeMillis(),
+                    title,
+                    text,
+                    bigText,
+                    subText,
+                    actions,
+                    true
+            ));
+        }
+    }
+
+    private static String boundedExtra(Bundle extras, String key, int max) {
+        if (extras == null) return "";
+        CharSequence cs = extras.getCharSequence(key);
+        if (cs == null) return "";
+        String value = cs.toString();
+        return value.length() > max ? value.substring(0, max) : value;
+    }
+
+    public JSONArray getRecordedNotifications(String packageName, int userId, boolean activeOnly) {
+        JSONArray out = new JSONArray();
+        if (packageName == null) return out;
+        NotificationRecord record = getNotificationRecord(packageName, userId);
+        synchronized (record.mHistory) {
+            for (NotificationRecord.RecordedNotification entry : record.mHistory) {
+                if (activeOnly && !entry.active) continue;
+                try {
+                    JSONObject item = new JSONObject()
+                            .put("sequence", entry.sequence)
+                            .put("id", entry.id)
+                            .put("tag", entry.tag == null ? JSONObject.NULL : entry.tag)
+                            .put("channel_id", entry.channelId == null ? JSONObject.NULL : entry.channelId)
+                            .put("timestamp_ms", entry.timestampMs)
+                            .put("title", entry.title)
+                            .put("text", entry.text)
+                            .put("big_text", entry.bigText)
+                            .put("sub_text", entry.subText)
+                            .put("actions", new JSONArray(entry.actions))
+                            .put("active", entry.active);
+                    out.put(item);
+                } catch (Exception ignored) {}
+            }
+        }
+        return out;
+    }
+
+    public void clearRecordedNotifications(String packageName, int userId) {
+        if (packageName == null) return;
+        NotificationRecord record = getNotificationRecord(packageName, userId);
+        synchronized (record.mHistory) {
+            record.mHistory.clear();
         }
     }
 

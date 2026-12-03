@@ -21,6 +21,7 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 
 import top.niunaijun.blackbox.BlackBoxCore;
+import top.niunaijun.blackbox.bridge.GuestLaunchTrace;
 import top.niunaijun.blackbox.app.BActivityThread;
 import top.niunaijun.blackbox.app.configuration.AppLifecycleCallback;
 import top.niunaijun.blackbox.utils.Reflector;
@@ -309,7 +310,9 @@ public class BaseInstrumentationDelegate extends Instrumentation {
 
     @Override
     public void callActivityOnCreate(Activity activity, Bundle icicle) {
+        GuestLaunchTrace.record("activity_create_started", activity.getClass().getName());
         mBaseInstrumentation.callActivityOnCreate(activity, icicle);
+        GuestLaunchTrace.record("activity_create_finished", activity.getClass().getName());
         for (AppLifecycleCallback appLifecycleCallback : BlackBoxCore.get().getAppLifecycleCallbacks()) {
             appLifecycleCallback.onActivityCreated(activity, icicle);
         }
@@ -317,7 +320,9 @@ public class BaseInstrumentationDelegate extends Instrumentation {
 
     @Override
     public void callActivityOnCreate(Activity activity, Bundle icicle, PersistableBundle persistentState) {
+        GuestLaunchTrace.record("activity_create_started", activity.getClass().getName());
         mBaseInstrumentation.callActivityOnCreate(activity, icicle, persistentState);
+        GuestLaunchTrace.record("activity_create_finished", activity.getClass().getName());
         for (AppLifecycleCallback appLifecycleCallback : BlackBoxCore.get().getAppLifecycleCallbacks()) {
             appLifecycleCallback.onActivityCreated(activity, icicle);
         }
@@ -326,6 +331,7 @@ public class BaseInstrumentationDelegate extends Instrumentation {
     @Override
     public void callActivityOnDestroy(Activity activity) {
         mBaseInstrumentation.callActivityOnDestroy(activity);
+        top.niunaijun.blackbox.bridge.GuestBridgeUi.paused(activity);
         for (AppLifecycleCallback appLifecycleCallback : BlackBoxCore.get().getAppLifecycleCallbacks()) {
             appLifecycleCallback.onActivityDestroyed(activity);
         }
@@ -358,7 +364,9 @@ public class BaseInstrumentationDelegate extends Instrumentation {
 
     @Override
     public void callActivityOnStart(Activity activity) {
+        GuestLaunchTrace.record("activity_start_started", activity.getClass().getName());
         mBaseInstrumentation.callActivityOnStart(activity);
+        GuestLaunchTrace.record("activity_start_finished", activity.getClass().getName());
         for (AppLifecycleCallback appLifecycleCallback : BlackBoxCore.get().getAppLifecycleCallbacks()) {
             appLifecycleCallback.onActivityStarted(activity);
         }
@@ -371,7 +379,10 @@ public class BaseInstrumentationDelegate extends Instrumentation {
 
     @Override
     public void callActivityOnResume(Activity activity) {
+        GuestLaunchTrace.record("activity_resume_started", activity.getClass().getName());
         mBaseInstrumentation.callActivityOnResume(activity);
+        GuestLaunchTrace.record("activity_resume_finished", activity.getClass().getName());
+        top.niunaijun.blackbox.bridge.GuestBridgeUi.resumed(activity);
         for (AppLifecycleCallback appLifecycleCallback : BlackBoxCore.get().getAppLifecycleCallbacks()) {
             appLifecycleCallback.onActivityResumed(activity);
         }
@@ -401,6 +412,7 @@ public class BaseInstrumentationDelegate extends Instrumentation {
     @Override
     public void callActivityOnPause(Activity activity) {
         mBaseInstrumentation.callActivityOnPause(activity);
+        top.niunaijun.blackbox.bridge.GuestBridgeUi.paused(activity);
         for (AppLifecycleCallback appLifecycleCallback : BlackBoxCore.get().getAppLifecycleCallbacks()) {
             appLifecycleCallback.onActivityPaused(activity);
         }

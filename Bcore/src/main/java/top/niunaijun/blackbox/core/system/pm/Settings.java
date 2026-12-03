@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Set;
 
 import top.niunaijun.blackbox.BlackBoxCore;
+import top.niunaijun.blackbox.core.env.AppSystemEnv;
 import top.niunaijun.blackbox.core.env.BEnvironment;
 import top.niunaijun.blackbox.core.system.BProcessManagerService;
 import top.niunaijun.blackbox.core.system.user.BUserHandle;
@@ -188,6 +189,10 @@ import top.niunaijun.blackbox.utils.compat.PackageParserCompat;
     }
 
     public void scanPackage(String packageName) {
+        // Leave old profile data on disk while resolving these packages through Android.
+        if (AppSystemEnv.isHostGooglePackage(packageName)) {
+            return;
+        }
         synchronized (mPackages) {
             updatePackageLP(BEnvironment.getAppDir(packageName));
         }
@@ -240,6 +245,12 @@ import top.niunaijun.blackbox.utils.compat.PackageParserCompat;
             throw new RuntimeException("parser apk error.");
         }
         aPackage.applicationInfo = BlackBoxCore.getPackageManager().getPackageInfo(aPackage.packageName, 0).applicationInfo;
+        if (aPackage.applicationInfo != null) {
+            aPackage.splitCodePaths = aPackage.applicationInfo.splitSourceDirs;
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                aPackage.splitNames = aPackage.applicationInfo.splitNames;
+            }
+        }
         return getPackageLPw(aPackage.packageName, aPackage, option);
     }
 

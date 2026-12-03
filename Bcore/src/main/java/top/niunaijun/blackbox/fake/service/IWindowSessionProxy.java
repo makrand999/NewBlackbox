@@ -53,7 +53,9 @@ public class IWindowSessionProxy extends BinderInvocationStub {
                 if (arg instanceof WindowManager.LayoutParams) {
                     WindowManager.LayoutParams lp = (WindowManager.LayoutParams) arg;
                     lp.packageName = BlackBoxCore.getHostPkg();
-                    if (BlackBoxCore.get().isDisableFlagSecure()) {
+                    if (BlackBoxCore.get().isDisableFlagSecure()
+                            && !top.niunaijun.blackbox.bridge.BridgePolicy.isTestUser(
+                                    top.niunaijun.blackbox.app.BActivityThread.getUserId())) {
                         lp.flags &= ~WindowManager.LayoutParams.FLAG_SECURE;
                     }
                 }
@@ -76,7 +78,10 @@ public class IWindowSessionProxy extends BinderInvocationStub {
                 }
                 if (arg instanceof WindowManager.LayoutParams) {
                     WindowManager.LayoutParams lp = (WindowManager.LayoutParams) arg;
-                    if (BlackBoxCore.get().isDisableFlagSecure()) {
+                    lp.packageName = BlackBoxCore.getHostPkg();
+                    if (BlackBoxCore.get().isDisableFlagSecure()
+                            && !top.niunaijun.blackbox.bridge.BridgePolicy.isTestUser(
+                                    top.niunaijun.blackbox.app.BActivityThread.getUserId())) {
                         lp.flags &= ~WindowManager.LayoutParams.FLAG_SECURE;
                     }
                 }

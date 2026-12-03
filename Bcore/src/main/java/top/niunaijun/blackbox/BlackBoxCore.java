@@ -37,7 +37,6 @@ import top.niunaijun.blackbox.app.BActivityThread;
 import top.niunaijun.blackbox.app.LauncherActivity;
 import top.niunaijun.blackbox.app.configuration.AppLifecycleCallback;
 import top.niunaijun.blackbox.app.configuration.ClientConfiguration;
-import top.niunaijun.blackbox.core.GmsCore;
 import top.niunaijun.blackbox.core.NativeCore;
 import top.niunaijun.blackbox.core.env.BEnvironment;
 import top.niunaijun.blackbox.core.system.DaemonService;
@@ -565,6 +564,29 @@ public class BlackBoxCore extends ClientConfiguration {
     }
     
     
+    private boolean isValidServerProcessState() {
+        try {
+            if (getContext() == null) {
+                Slog.w(TAG, "Context is null, server process state invalid");
+                return false;
+            }
+            if (!isServerProcess()) {
+                Slog.w(TAG, "Not in server process");
+                return false;
+            }
+            try {
+                getContext().getPackageName();
+            } catch (Exception e) {
+                Slog.w(TAG, "Package name access failed, server process state invalid: " + e.getMessage());
+                return false;
+            }
+            return true;
+        } catch (Exception e) {
+            Slog.w(TAG, "Server process state validation failed: " + e.getMessage());
+            return false;
+        }
+    }
+
     private boolean isValidProcessState() {
         try {
             
@@ -876,81 +898,69 @@ public class BlackBoxCore extends ClientConfiguration {
         if (isServerProcess()) {
             if (clientConfiguration.isEnableDaemonService()) {
                 try {
-                    
-                    if (!isValidProcessState()) {
+                    if (!isValidServerProcessState()) {
                         Slog.w(TAG, "Server process state is invalid, delaying service start");
-                        
                         scheduleDelayedServerServiceStart();
-                        return;
-                    }
-                    
-                    Intent intent = new Intent();
-                    intent.setClass(getContext(), DaemonService.class);
-                    
-                    
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    
-                    boolean serviceStarted = false;
-                    int maxRetries = 3;
-                    
-                    for (int retry = 0; retry < maxRetries && !serviceStarted; retry++) {
-                        try {
-                            if (retry > 0) {
-                                Slog.d(TAG, "Retry attempt " + (retry + 1) + " for starting DaemonService in server process");
-                                
-                                if (retry == 1) {
-                                    
-                                    Slog.d(TAG, "First retry for server process - continuing immediately");
-                                } else {
-                                    
-                                    scheduleDelayedServerRetry(intent, retry);
-                                    return;
+                    } else {
+                        Intent intent = new Intent();
+                        intent.setClass(getContext(), DaemonService.class);
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+
+                        boolean serviceStarted = false;
+                        int maxRetries = 3;
+
+                        for (int retry = 0; retry < maxRetries && !serviceStarted; retry++) {
+                            try {
+                                if (retry > 0) {
+                                    Slog.d(TAG, "Retry attempt " + (retry + 1) + " for starting DaemonService in server process");
+                                    if (retry == 1) {
+                                        Slog.d(TAG, "First retry for server process - continuing immediately");
+                                    } else {
+                                        scheduleDelayedServerRetry(intent, retry);
+                                        break;
+                                    }
                                 }
-                            }
-                            
-                            if (BuildCompat.isOreo()) {
-                                getContext().startForegroundService(intent);
-                                Slog.d(TAG, "Started DaemonService as foreground service in server process");
-                                serviceStarted = true;
-                            } else {
-                                getContext().startService(intent);
-                                Slog.d(TAG, "Started DaemonService as regular service in server process");
-                                serviceStarted = true;
-                            }
-                            
-                        } catch (SecurityException e) {
-                            if (e.getMessage() != null && e.getMessage().contains("MissingForegroundServiceTypeException")) {
-                                Slog.w(TAG, "Foreground service type missing in server process, falling back to regular service");
-                                try {
-                                    getContext().startService(intent);
-                                    Slog.d(TAG, "Started DaemonService as regular service in server process (fallback)");
+
+                                if (BuildCompat.isOreo()) {
+                                    getContext().startForegroundService(intent);
+                                    Slog.d(TAG, "Started DaemonService as foreground service in server process");
                                     serviceStarted = true;
-                                } catch (Exception fallbackEx) {
-                                    Slog.e(TAG, "Failed to start DaemonService in server process even as regular service: " + fallbackEx.getMessage(), fallbackEx);
-                                    handleServerServiceStartFailure(retry, maxRetries, fallbackEx);
+                                } else {
+                                    getContext().startService(intent);
+                                    Slog.d(TAG, "Started DaemonService as regular service in server process");
+                                    serviceStarted = true;
                                 }
-                            } else if (e.getMessage() != null && e.getMessage().contains("process is bad")) {
-                                Slog.w(TAG, "Server process is bad, attempting to recover and retry");
-                                handleServerProcessBadError(retry, maxRetries);
-                            } else {
-                                Slog.e(TAG, "Security exception starting DaemonService in server process: " + e.getMessage(), e);
+                            } catch (SecurityException e) {
+                                if (e.getMessage() != null && e.getMessage().contains("MissingForegroundServiceTypeException")) {
+                                    Slog.w(TAG, "Foreground service type missing in server process, falling back to regular service");
+                                    try {
+                                        getContext().startService(intent);
+                                        Slog.d(TAG, "Started DaemonService as regular service in server process (fallback)");
+                                        serviceStarted = true;
+                                    } catch (Exception fallbackEx) {
+                                        Slog.e(TAG, "Failed to start DaemonService in server process even as regular service: " + fallbackEx.getMessage(), fallbackEx);
+                                        handleServerServiceStartFailure(retry, maxRetries, fallbackEx);
+                                    }
+                                } else if (e.getMessage() != null && e.getMessage().contains("process is bad")) {
+                                    Slog.w(TAG, "Server process is bad, attempting to recover and retry");
+                                    handleServerProcessBadError(retry, maxRetries);
+                                } else {
+                                    Slog.e(TAG, "Security exception starting DaemonService in server process: " + e.getMessage(), e);
+                                    handleServerServiceStartFailure(retry, maxRetries, e);
+                                }
+                            } catch (Exception e) {
+                                Slog.e(TAG, "Failed to start DaemonService in server process: " + e.getMessage(), e);
                                 handleServerServiceStartFailure(retry, maxRetries, e);
                             }
-                        } catch (Exception e) {
-                            Slog.e(TAG, "Failed to start DaemonService in server process: " + e.getMessage(), e);
-                            handleServerServiceStartFailure(retry, maxRetries, e);
+                        }
+
+                        if (!serviceStarted) {
+                            Slog.e(TAG, "Failed to start DaemonService in server process after " + maxRetries + " attempts");
+                            tryAlternativeServerStartupMethods();
                         }
                     }
-                    
-                    if (!serviceStarted) {
-                        Slog.e(TAG, "Failed to start DaemonService in server process after " + maxRetries + " attempts");
-                        
-                        tryAlternativeServerStartupMethods();
-                    }
-                    
                 } catch (Exception e) {
                     Slog.e(TAG, "Unexpected error starting DaemonService in server process: " + e.getMessage(), e);
-                    
                     scheduleDelayedServerServiceStart();
                 }
             }
@@ -1216,24 +1226,6 @@ public class BlackBoxCore extends ClientConfiguration {
         mAppLifecycleCallbacks.add(appLifecycleCallback);
     }
 
-    public boolean isSupportGms() {
-        return GmsCore.isSupportGms();
-    }
-
-    public boolean isInstallGms(int userId) {
-        return GmsCore.isInstalledGoogleService(userId);
-    }
-
-    public InstallResult installGms(int userId) {
-        return GmsCore.installGApps(userId);
-    }
-
-    public boolean uninstallGms(int userId) {
-        GmsCore.uninstallGApps(userId);
-        return !GmsCore.isInstalledGoogleService(userId);
-    }
-
-    
     private enum ProcessType {
         
         Server,

@@ -1,0 +1,22 @@
+[Unit]
+Description=NewBlackbox testing control plane and MCP server
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=newblackbox-bridge
+StateDirectoryMode=0700
+LoadCredential=bridge-config:/etc/newblackbox-bridge/config.json
+Environment=NEWBLACKBOX_BRIDGE_CONFIG=%d/bridge-config
+WorkingDirectory=/opt/newblackbox-bridge
+ExecStart=/usr/bin/node /opt/newblackbox-bridge/server.mjs
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

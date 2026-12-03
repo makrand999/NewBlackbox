@@ -41,6 +41,8 @@ public class AttributionSourceUtils {
     public static void fixAttributionSourceUid(Object attributionSource) {
         try {
             if (attributionSource == null) return;
+            top.niunaijun.blackbox.utils.compat.ContextCompat.fixAttributionSourceState(
+                    attributionSource, top.niunaijun.blackbox.BlackBoxCore.getHostUid());
             
             Class<?> attributionSourceClass = attributionSource.getClass();
             

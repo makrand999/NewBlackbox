@@ -13,6 +13,7 @@ import java.lang.reflect.Method;
 
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.app.BActivityThread;
+import top.niunaijun.blackbox.core.env.AppSystemEnv;
 import top.niunaijun.blackbox.fake.hook.MethodHook;
 import top.niunaijun.blackbox.fake.hook.ProxyMethod;
 import top.niunaijun.blackbox.fake.provider.FileProviderHandler;
@@ -38,8 +39,14 @@ public class ActivityManagerCommonProxy {
             assert intent != null;
             
             
-            if (intent.getParcelableExtra("_B_|_target_") != null) {
+            if (AppSystemEnv.targetsHostGooglePackage(intent)
+                    || intent.getParcelableExtra("_B_|_target_") != null) {
                 return method.invoke(who, args);
+            }
+            if (top.niunaijun.blackbox.bridge.BridgePolicy.isTestUser(BActivityThread.getUserId())
+                    && top.niunaijun.blackbox.bridge.GuestBridgePlugins.handlePermissionRequestIntent(
+                            intent, StartActivityCompat.getRequestCode(args))) {
+                return 0;
             }
             if (ComponentUtils.isRequestInstall(intent)) {
                 File file = FileProviderHandler.convertFile(BActivityThread.getApplication(), intent.getData());

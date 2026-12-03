@@ -13,6 +13,7 @@ import top.niunaijun.blackbox.app.BActivityThread;
 import top.niunaijun.blackbox.fake.hook.BinderInvocationStub;
 import top.niunaijun.blackbox.fake.hook.MethodHook;
 import top.niunaijun.blackbox.fake.hook.ProxyMethod;
+import top.niunaijun.blackbox.utils.MethodParameterUtils;
 import top.niunaijun.blackbox.utils.Slog;
 import top.niunaijun.blackbox.utils.UIDSpoofingHelper;
 
@@ -46,33 +47,26 @@ public class IJobServiceProxy extends BinderInvocationStub {
                     return 0; 
                 }
                 
-                if (args[0] == null) {
-                    Slog.w(TAG, "Schedule: args[0] is null, returning RESULT_FAILURE");
-                    return 0; 
+                int jobInfoIndex = MethodParameterUtils.getIndex(args, JobInfo.class);
+                if (jobInfoIndex == -1 || args[jobInfoIndex] == null) {
+                    Slog.w(TAG, "Schedule: JobInfo not found in args, forwarding");
+                    return method.invoke(who, args);
                 }
-                
-                if (!(args[0] instanceof JobInfo)) {
-                    Slog.w(TAG, "Schedule: args[0] is not JobInfo: " + args[0].getClass().getSimpleName());
-                    
-                    return handleNonJobInfoSchedule(who, method, args);
-                }
-                
-                JobInfo jobInfo = (JobInfo) args[0];
+
+                JobInfo jobInfo = (JobInfo) args[jobInfoIndex];
                 Slog.d(TAG, "Schedule: Processing JobInfo for package: " + jobInfo.getService().getPackageName());
-                
-                
+
                 try {
                     JobInfo proxyJobInfo = BlackBoxCore.getBJobManager().schedule(jobInfo);
                     if (proxyJobInfo != null) {
-                        args[0] = proxyJobInfo;
+                        args[jobInfoIndex] = proxyJobInfo;
                         Slog.d(TAG, "Schedule: Successfully created proxy JobInfo");
                         return method.invoke(who, args);
                     }
                 } catch (Exception e) {
                     Slog.w(TAG, "Schedule: BlackBox job manager failed, trying system fallback", e);
                 }
-                
-                
+
                 return scheduleWithUIDSpoofing(who, method, args, jobInfo);
                 
             } catch (Exception e) {
@@ -181,14 +175,16 @@ public class IJobServiceProxy extends BinderInvocationStub {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             try {
-                Integer jobId = (Integer) args[0];
-                if (jobId == null) {
+                int jobIdIndex = MethodParameterUtils.getIndex(args, Integer.class);
+                if (jobIdIndex == -1 || args[jobIdIndex] == null) {
                     Slog.w(TAG, "Cancel: JobId is null");
                     return method.invoke(who, args);
                 }
-                
-                args[0] = BlackBoxCore.getBJobManager()
-                        .cancel(BActivityThread.getAppConfig().processName, jobId);
+                Integer jobId = (Integer) args[jobIdIndex];
+                String processName = BActivityThread.getAppConfig() != null
+                        ? BActivityThread.getAppConfig().processName
+                        : BActivityThread.getAppProcessName();
+                args[jobIdIndex] = BlackBoxCore.getBJobManager().cancel(processName, jobId);
                 return method.invoke(who, args);
             } catch (Exception e) {
                 Slog.e(TAG, "Cancel: Error canceling job", e);
@@ -202,7 +198,10 @@ public class IJobServiceProxy extends BinderInvocationStub {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             try {
-                BlackBoxCore.getBJobManager().cancelAll(BActivityThread.getAppConfig().processName);
+                String processName = BActivityThread.getAppConfig() != null
+                        ? BActivityThread.getAppConfig().processName
+                        : BActivityThread.getAppProcessName();
+                BlackBoxCore.getBJobManager().cancelAll(processName);
                 return method.invoke(who, args);
             } catch (Exception e) {
                 Slog.e(TAG, "CancelAll: Error canceling all jobs", e);
@@ -221,34 +220,27 @@ public class IJobServiceProxy extends BinderInvocationStub {
                     Slog.w(TAG, "Enqueue: No arguments provided, returning RESULT_FAILURE");
                     return 0; 
                 }
-                
-                if (args[0] == null) {
-                    Slog.w(TAG, "Enqueue: args[0] is null, returning RESULT_FAILURE");
-                    return 0; 
+
+                int jobInfoIndex = MethodParameterUtils.getIndex(args, JobInfo.class);
+                if (jobInfoIndex == -1 || args[jobInfoIndex] == null) {
+                    Slog.w(TAG, "Enqueue: JobInfo not found in args, forwarding");
+                    return method.invoke(who, args);
                 }
-                
-                if (!(args[0] instanceof JobInfo)) {
-                    Slog.w(TAG, "Enqueue: args[0] is not JobInfo: " + args[0].getClass().getSimpleName());
-                    
-                    return handleNonJobInfoEnqueue(who, method, args);
-                }
-                
-                JobInfo jobInfo = (JobInfo) args[0];
+
+                JobInfo jobInfo = (JobInfo) args[jobInfoIndex];
                 Slog.d(TAG, "Enqueue: Processing JobInfo for package: " + jobInfo.getService().getPackageName());
-                
-                
+
                 try {
                     JobInfo proxyJobInfo = BlackBoxCore.getBJobManager().schedule(jobInfo);
                     if (proxyJobInfo != null) {
-                        args[0] = proxyJobInfo;
+                        args[jobInfoIndex] = proxyJobInfo;
                         Slog.d(TAG, "Enqueue: Successfully created proxy JobInfo");
                         return method.invoke(who, args);
                     }
                 } catch (Exception e) {
                     Slog.w(TAG, "Enqueue: BlackBox job manager failed, trying system fallback", e);
                 }
-                
-                
+
                 return enqueueWithUIDSpoofing(who, method, args, jobInfo);
                 
             } catch (Exception e) {

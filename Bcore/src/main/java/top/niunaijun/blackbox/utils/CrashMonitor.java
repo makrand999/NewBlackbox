@@ -136,11 +136,17 @@ public class CrashMonitor {
     
     private static void installGlobalCrashHandlers() {
         try {
-            
+            final Thread.UncaughtExceptionHandler previousHandler = Thread.getDefaultUncaughtExceptionHandler();
             Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
                 @Override
                 public void uncaughtException(Thread thread, Throwable throwable) {
-                    handleCrash("JavaException", thread, throwable);
+                    try {
+                        handleCrash("JavaException", thread, throwable);
+                    } finally {
+                        if (previousHandler != null && previousHandler != this) {
+                            previousHandler.uncaughtException(thread, throwable);
+                        }
+                    }
                 }
             });
             

@@ -24,7 +24,7 @@ public class UidMethodProxy extends MethodHook {
     @Override
     protected Object hook(Object who, Method method, Object[] args) throws Throwable {
         int uid = (int) args[index];
-        if (uid == BActivityThread.getBUid()) {
+        if (uid == BActivityThread.getBUid() || (uid > 0 && uid == BActivityThread.getBAppId())) {
             args[index] = BlackBoxCore.getHostUid();
         }
         return method.invoke(who, args);

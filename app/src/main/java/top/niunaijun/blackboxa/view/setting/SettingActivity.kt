@@ -5,15 +5,19 @@ import android.content.Intent
 import android.os.Bundle
 import top.niunaijun.blackboxa.R
 import top.niunaijun.blackboxa.databinding.ActivitySettingBinding
+import top.niunaijun.blackboxa.update.AppUpdateUi
 import top.niunaijun.blackboxa.util.inflate
 import top.niunaijun.blackboxa.view.base.BaseActivity
 
 class SettingActivity : BaseActivity() {
 
     private val viewBinding: ActivitySettingBinding by inflate()
+    internal lateinit var appUpdates: AppUpdateUi
+        private set
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        appUpdates = AppUpdateUi(this)
         setContentView(viewBinding.root)
         initToolbar(viewBinding.toolbarLayout.toolbar, R.string.setting, true)
         supportFragmentManager.beginTransaction()

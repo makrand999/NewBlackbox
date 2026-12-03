@@ -23,6 +23,7 @@ import top.niunaijun.blackbox.fake.service.ClassLoaderProxy;
 public class NativeCrashPrevention {
     private static final String TAG = "NativeCrashPrevention";
     private static boolean sIsInitialized = false;
+    private static volatile Thread.UncaughtExceptionHandler sPreviousExceptionHandler;
     
     
     private static final Map<String, PreventionResult> sPreventionCache = new HashMap<>();
@@ -93,12 +94,15 @@ public class NativeCrashPrevention {
             Slog.d(TAG, "Signal handlers prepared (requires native implementation)");
             
             
-            Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            Thread.UncaughtExceptionHandler current = Thread.getDefaultUncaughtExceptionHandler();
+            Thread.UncaughtExceptionHandler handler = new Thread.UncaughtExceptionHandler() {
                 @Override
                 public void uncaughtException(Thread thread, Throwable throwable) {
-                    handleNativeCrash(thread, throwable);
+                    handleNativeCrash(thread, throwable, this);
                 }
-            });
+            };
+            sPreviousExceptionHandler = current;
+            Thread.setDefaultUncaughtExceptionHandler(handler);
             
         } catch (Exception e) {
             Slog.w(TAG, "Failed to install signal handlers: " + e.getMessage());
@@ -106,36 +110,28 @@ public class NativeCrashPrevention {
     }
     
     
-    private static void handleNativeCrash(Thread thread, Throwable throwable) {
+    private static void handleNativeCrash(Thread thread, Throwable throwable, Thread.UncaughtExceptionHandler self) {
         try {
             String threadName = thread.getName();
-            String errorMessage = throwable.getMessage();
+            String errorMessage = throwable != null ? throwable.getMessage() : null;
             
             Slog.w(TAG, "Native crash detected in thread: " + threadName + " - " + errorMessage);
             
             
             if (isNativeCrash(throwable)) {
                 Slog.w(TAG, "Native crash confirmed, attempting recovery");
-                
-                
                 boolean recovered = attemptNativeCrashRecovery(thread, throwable);
-                
-                if (recovered) {
-                    Slog.d(TAG, "Successfully recovered from native crash");
-                    return; 
-                } else {
+                if (!recovered) {
                     Slog.w(TAG, "Failed to recover from native crash");
                 }
             }
-            
-            
-            Thread.UncaughtExceptionHandler originalHandler = getOriginalExceptionHandler();
-            if (originalHandler != null) {
-                originalHandler.uncaughtException(thread, throwable);
-            }
-            
         } catch (Exception e) {
             Slog.e(TAG, "Error handling native crash: " + e.getMessage());
+        } finally {
+            Thread.UncaughtExceptionHandler prev = sPreviousExceptionHandler;
+            if (prev != null && prev != self) {
+                prev.uncaughtException(thread, throwable);
+            }
         }
     }
     
@@ -434,19 +430,6 @@ public class NativeCrashPrevention {
             
         } catch (Exception e) {
             Slog.w(TAG, "Failed to setup thread monitoring: " + e.getMessage());
-        }
-    }
-    
-    
-    private static Thread.UncaughtExceptionHandler getOriginalExceptionHandler() {
-        try {
-            
-            Field handlerField = Thread.class.getDeclaredField("defaultUncaughtExceptionHandler");
-            handlerField.setAccessible(true);
-            return (Thread.UncaughtExceptionHandler) handlerField.get(null);
-        } catch (Exception e) {
-            Slog.w(TAG, "Could not get original exception handler: " + e.getMessage());
-            return null;
         }
     }
     

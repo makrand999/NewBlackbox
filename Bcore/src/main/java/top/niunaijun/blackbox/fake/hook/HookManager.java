@@ -52,13 +52,9 @@ import top.niunaijun.blackbox.fake.service.MediaRecorderClassProxy;
 import top.niunaijun.blackbox.fake.service.SQLiteDatabaseProxy;
 import top.niunaijun.blackbox.fake.service.ClassLoaderProxy;
 import top.niunaijun.blackbox.fake.service.FileSystemProxy;
-import top.niunaijun.blackbox.fake.service.GmsProxy;
 import top.niunaijun.blackbox.fake.service.LevelDbProxy;
 import top.niunaijun.blackbox.fake.service.DeviceIdProxy;
-import top.niunaijun.blackbox.fake.service.GoogleAccountManagerProxy;
-import top.niunaijun.blackbox.fake.service.AuthenticationProxy;
 import top.niunaijun.blackbox.fake.service.AndroidIdProxy;
-import top.niunaijun.blackbox.fake.service.AudioPermissionProxy;
 import top.niunaijun.blackbox.fake.service.NetworkPermissionCompat;
 
 import top.niunaijun.blackbox.fake.service.INetworkManagementServiceProxy;
@@ -89,7 +85,13 @@ import top.niunaijun.blackbox.utils.Slog;
 import top.niunaijun.blackbox.utils.compat.BuildCompat;
 import top.niunaijun.blackbox.fake.service.ISettingsProviderProxy;
 import top.niunaijun.blackbox.fake.service.FeatureFlagUtilsProxy;
-import top.niunaijun.blackbox.fake.service.WorkManagerProxy;
+import top.niunaijun.blackbox.fake.service.IClipboardProxy;
+import top.niunaijun.blackbox.fake.service.ILocaleManagerProxy;
+import top.niunaijun.blackbox.fake.service.IPermissionCheckerProxy;
+import top.niunaijun.blackbox.fake.service.IBiometricServiceProxy;
+import top.niunaijun.blackbox.fake.service.IGameManagerProxy;
+import top.niunaijun.blackbox.fake.service.IDomainVerificationManagerProxy;
+import top.niunaijun.blackbox.fake.service.ISubProxy;
 
 
 
@@ -126,7 +128,6 @@ public class HookManager {
             addInjector(new ContentResolverProxy());
             addInjector(new SystemLibraryProxy());
             addInjector(new ReLinkerProxy());
-            addInjector(new WorkManagerProxy());
             addInjector(new MediaRecorderProxy());
             addInjector(new AudioRecordProxy());
             addInjector(new IMiuiSecurityManagerProxy());
@@ -136,17 +137,12 @@ public class HookManager {
             addInjector(new SQLiteDatabaseProxy());
             addInjector(new ClassLoaderProxy());
             addInjector(new FileSystemProxy());
-            addInjector(new GmsProxy());
             addInjector(new LevelDbProxy());
             addInjector(new DeviceIdProxy());
-            addInjector(new GoogleAccountManagerProxy());
-            addInjector(new AuthenticationProxy());
             addInjector(new AndroidIdProxy());
-            addInjector(new AudioPermissionProxy());
             addInjector(new ILocationManagerProxy());
             addInjector(new IStorageManagerProxy());
             addInjector(new ILauncherAppsProxy());
-            addInjector(new IJobServiceProxy());
             addInjector(new IAccessibilityManagerProxy());
             addInjector(new ITelephonyRegistryProxy());
             addInjector(new IDevicePolicyManagerProxy());
@@ -176,10 +172,19 @@ public class HookManager {
             addInjector(new IWifiScannerProxy());
             addInjector(new ApkAssetsProxy());
             addInjector(new ResourcesManagerProxy());
-            
+            addSystemServiceProxyIfPresent(android.content.Context.CLIPBOARD_SERVICE, new IClipboardProxy());
+            addSystemServiceProxyIfPresent("isub", new ISubProxy());
+
+            if (BuildCompat.isTiramisu()) {
+                addSystemServiceProxyIfPresent("locale", new ILocaleManagerProxy());
+            }
+
             if (BuildCompat.isS()) {
                 addInjector(new IActivityClientProxy(null));
                 addInjector(new IVpnManagerProxy());
+                addSystemServiceProxyIfPresent("permission_checker", new IPermissionCheckerProxy());
+                addSystemServiceProxyIfPresent("game", new IGameManagerProxy());
+                addSystemServiceProxyIfPresent("domain_verification", new IDomainVerificationManagerProxy());
             }
             
             if (BuildCompat.isS()) {
@@ -192,6 +197,7 @@ public class HookManager {
             
             if (BuildCompat.isQ()) {
                 addInjector(new IActivityTaskManagerProxy());
+                addSystemServiceProxyIfPresent("biometric", new IBiometricServiceProxy());
             }
             
             if (BuildCompat.isPie()) {
@@ -239,6 +245,15 @@ public class HookManager {
                 Log.d(TAG, "checkEnv: " + aClass.getSimpleName() + " is bad env");
                 iInjectHook.injectHook();
             }
+        }
+    }
+
+    private void addSystemServiceProxyIfPresent(String serviceName, IInjectHook hook) {
+        try {
+            if (black.android.os.BRServiceManager.get().getService(serviceName) != null) {
+                addInjector(hook);
+            }
+        } catch (Throwable ignored) {
         }
     }
 

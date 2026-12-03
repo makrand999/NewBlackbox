@@ -15,12 +15,14 @@ import android.content.pm.ResolveInfo;
 import android.content.pm.ServiceInfo;
 import android.net.Uri;
 import android.os.Binder;
+import android.os.Build;
 import android.os.RemoteException;
 import android.text.TextUtils;
 
 import java.io.File;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -29,7 +31,8 @@ import java.util.Objects;
 import java.util.UUID;
 
 import top.niunaijun.blackbox.BlackBoxCore;
-import top.niunaijun.blackbox.core.GmsCore;
+import top.niunaijun.blackbox.bridge.BridgePolicy;
+import top.niunaijun.blackbox.core.env.AppSystemEnv;
 import top.niunaijun.blackbox.core.env.BEnvironment;
 import top.niunaijun.blackbox.core.system.BProcessManagerService;
 import top.niunaijun.blackbox.core.system.ISystemService;
@@ -448,17 +451,13 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
                     result = mComponentResolver.queryActivities(
                             intent, resolvedType, flags, pkg.activities, userId);
                 }
-                if (result == null || result.size() == 0) {
-                    
-                    
-                    if (result == null) {
-                        result = new ArrayList<>();
-                    }
+                if (result == null) {
+                    result = new ArrayList<>();
                 }
                 return result;
             }
+            return mComponentResolver.queryActivities(intent, resolvedType, flags, userId);
         }
-        return Collections.emptyList();
     }
 
     @Override
@@ -506,8 +505,6 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
         if (!sUserManager.exists(userId)) return Collections.emptyList();
 
         List<ProviderInfo> providers = new ArrayList<>();
-        if (TextUtils.isEmpty(processName))
-            return providers;
         providers.addAll(mComponentResolver.queryProviders(processName, null, flags, userId));
         return providers;
     }
@@ -589,9 +586,13 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
 
     @Override
     public void deleteUser(int userId) throws RemoteException {
-        synchronized (mPackages) {
-            for (BPackageSettings ps : mPackages.values()) {
-                uninstallPackageAsUser(ps.pkg.packageName, userId);
+        synchronized (mInstallLock) {
+            List<String> packages;
+            synchronized (mPackages) {
+                packages = new ArrayList<>(mPackages.keySet());
+            }
+            for (String packageName : packages) {
+                uninstallPackageAsUser(packageName, userId);
             }
         }
     }
@@ -613,7 +614,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
         synchronized (mPackages) {
             List<InstalledPackage> installedPackages = new ArrayList<>();
             for (BPackageSettings ps : mPackages.values()) {
-                if (ps.getInstalled(userId) && !GmsCore.isGoogleAppOrService(ps.pkg.packageName)) {
+                if (ps.getInstalled(userId)) {
                     InstalledPackage installedPackage = new InstalledPackage();
                     installedPackage.userId = userId;
                     installedPackage.packageName = ps.pkg.packageName;
@@ -670,6 +671,20 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
 
             
             String packageName = packageArchiveInfo.packageName;
+            synchronized (mPackages) {
+                BPackageSettings existing = mPackages.get(packageName);
+                if (existing != null) {
+                    for (int owner : existing.getUserIds()) {
+                        if (existing.getInstalled(owner) &&
+                                BridgePolicy.isTestUser(owner) != BridgePolicy.isTestUser(userId)) {
+                            return result.installError(packageName, "Package is installed in an incompatible virtual profile.");
+                        }
+                    }
+                }
+            }
+            if (AppSystemEnv.isHostGooglePackage(packageName)) {
+                return result.installError(packageName, "BlackBox uses the Google Play components installed on the device.");
+            }
             String hostPackageName = BlackBoxCore.getHostPkg();
             if (packageName.equals(hostPackageName)) {
                 return result.installError("Cannot clone BlackBox app from within BlackBox. This would create infinite recursion and is not allowed for security reasons.");
@@ -682,7 +697,49 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
                 Slog.w(TAG, "Installing potentially BlackBox-related app: " + packageName + ". Proceed with caution.");
             }
 
-            boolean support = AbiUtils.isSupport(apkFile);
+            List<File> allApks = new ArrayList<>();
+            allApks.add(apkFile);
+            String[] collectedSplitPaths = null;
+            String[] collectedSplitNames = null;
+            PackageInfo hostPackageInfo = null;
+            try {
+                hostPackageInfo = BlackBoxCore.getPackageManager().getPackageInfo(packageName, 0);
+            } catch (Throwable ignored) {
+            }
+            boolean matchesHostApk = option.isFlag(InstallOption.FLAG_SYSTEM)
+                    || (hostPackageInfo != null && hostPackageInfo.applicationInfo != null
+                    && apkFile.getAbsolutePath().equals(hostPackageInfo.applicationInfo.sourceDir));
+            if (matchesHostApk && hostPackageInfo != null && hostPackageInfo.applicationInfo != null) {
+                collectedSplitPaths = hostPackageInfo.applicationInfo.splitSourceDirs;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    collectedSplitNames = hostPackageInfo.applicationInfo.splitNames;
+                }
+            } else if ("base.apk".equals(apkFile.getName()) && apkFile.getParentFile() != null) {
+                File[] siblings = apkFile.getParentFile().listFiles((dir, name) ->
+                        name.startsWith("split_") && name.endsWith(".apk"));
+                if (siblings != null && siblings.length > 0) {
+                    Arrays.sort(siblings);
+                    collectedSplitPaths = new String[siblings.length];
+                    collectedSplitNames = new String[siblings.length];
+                    for (int idx = 0; idx < siblings.length; idx++) {
+                        collectedSplitPaths[idx] = siblings[idx].getAbsolutePath();
+                        String splitName = siblings[idx].getName();
+                        collectedSplitNames[idx] = splitName.substring("split_".length(), splitName.length() - ".apk".length());
+                    }
+                }
+            }
+            if (collectedSplitPaths != null) {
+                for (String splitPath : collectedSplitPaths) {
+                    if (!TextUtils.isEmpty(splitPath)) {
+                        File splitFile = new File(splitPath);
+                        if (splitFile.exists() && splitFile.isFile()) {
+                            allApks.add(splitFile);
+                        }
+                    }
+                }
+            }
+
+            boolean support = AbiUtils.isSupport(allApks);
             if (!support) {
                 String msg = packageArchiveInfo.applicationInfo.loadLabel(BlackBoxCore.getPackageManager()) + "[" + packageArchiveInfo.packageName + "]";
                 return result.installError(packageArchiveInfo.packageName,
@@ -694,8 +751,26 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
             }
             result.packageName = aPackage.packageName;
 
-            if (option.isFlag(InstallOption.FLAG_SYSTEM)) {
-                aPackage.applicationInfo = BlackBoxCore.getPackageManager().getPackageInfo(aPackage.packageName, 0).applicationInfo;
+            if ((aPackage.splitCodePaths == null || aPackage.splitCodePaths.length == 0) && collectedSplitPaths != null) {
+                aPackage.splitCodePaths = collectedSplitPaths;
+                aPackage.splitNames = collectedSplitNames;
+            }
+
+            if (option.isFlag(InstallOption.FLAG_SYSTEM) && hostPackageInfo != null && hostPackageInfo.applicationInfo != null) {
+                aPackage.applicationInfo = hostPackageInfo.applicationInfo;
+                aPackage.splitCodePaths = hostPackageInfo.applicationInfo.splitSourceDirs;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    aPackage.splitNames = hostPackageInfo.applicationInfo.splitNames;
+                }
+            } else if (option.isFlag(InstallOption.FLAG_SYSTEM)) {
+                ApplicationInfo sysAi = BlackBoxCore.getPackageManager().getPackageInfo(aPackage.packageName, 0).applicationInfo;
+                aPackage.applicationInfo = sysAi;
+                if (sysAi != null) {
+                    aPackage.splitCodePaths = sysAi.splitSourceDirs;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        aPackage.splitNames = sysAi.splitNames;
+                    }
+                }
             }
             BPackageSettings bPackageSettings = mSettings.getPackageLPw(aPackage.packageName, aPackage, option);
 

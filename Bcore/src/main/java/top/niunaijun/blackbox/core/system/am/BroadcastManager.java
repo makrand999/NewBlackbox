@@ -85,9 +85,9 @@ public class BroadcastManager implements PackageMonitor {
                 List<BPackage.ActivityIntentInfo> intents = receiver.intents;
                 for (BPackage.ActivityIntentInfo intent : intents) {
                     ProxyBroadcastReceiver proxyBroadcastReceiver = new ProxyBroadcastReceiver();
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         BlackBoxCore.getContext().registerReceiver(proxyBroadcastReceiver, intent.intentFilter, Context.RECEIVER_EXPORTED);
-                    }else{
+                    } else {
                         BlackBoxCore.getContext().registerReceiver(proxyBroadcastReceiver, intent.intentFilter);
                     }
                     addReceiver(bPackage.packageName, proxyBroadcastReceiver);
@@ -143,7 +143,17 @@ public class BroadcastManager implements PackageMonitor {
     @Override
     public void onPackageInstalled(String packageName, int userId) {
         synchronized (mReceivers) {
-            mReceivers.remove(packageName);
+            List<BroadcastReceiver> oldReceivers = mReceivers.remove(packageName);
+            if (oldReceivers != null) {
+                for (BroadcastReceiver receiver : oldReceivers) {
+                    if (receiver != null) {
+                        try {
+                            BlackBoxCore.getContext().unregisterReceiver(receiver);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
             BPackageSettings bPackageSetting = mPms.getBPackageSetting(packageName);
             if (bPackageSetting != null) {
                 registerPackage(bPackageSetting.pkg);

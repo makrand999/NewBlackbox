@@ -21,6 +21,7 @@ import android.content.pm.ServiceInfo;
 import android.content.res.Resources;
 import android.os.Binder;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.ConditionVariable;
 import android.os.Handler;
 import android.os.IBinder;
@@ -61,6 +62,7 @@ import black.com.android.internal.content.BRReferrerIntent;
 import black.dalvik.system.BRVMRuntime;
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.app.configuration.AppLifecycleCallback;
+import top.niunaijun.blackbox.bridge.GuestLaunchTrace;
 import top.niunaijun.blackbox.app.dispatcher.AppServiceDispatcher;
 import top.niunaijun.blackbox.core.CrashHandler;
 import top.niunaijun.blackbox.core.IBActivityThread;
@@ -93,6 +95,17 @@ public class BActivityThread extends IBActivityThread.Stub {
     private static BActivityThread sBActivityThread;
     private AppBindData mBoundApplication;
     private Application mInitialApplication;
+
+    @Override
+    public Bundle bridgeUi(Bundle request) {
+        AppConfig config = getAppConfig();
+        if (NativeCore.getKernelBinderUid() != BlackBoxCore.getHostUid() || config == null || config.token == null
+                || !config.token.equals(request.getBinder("guest_token"))) {
+            throw new SecurityException("Caller does not own the guest process");
+        }
+        return top.niunaijun.blackbox.bridge.GuestBridgeUi.execute(request);
+    }
+
     private AppConfig mAppConfig;
     private final List<ProviderInfo> mProviders = new ArrayList<>();
     private final Handler mH = BlackBoxCore.get().getHandler();
@@ -178,6 +191,7 @@ public class BActivityThread extends IBActivityThread.Stub {
                 throw new RuntimeException("reject init process: " + appConfig.processName + ", this process is : " + this.mAppConfig.processName);
             }
             this.mAppConfig = appConfig;
+            NativeCore.updateBinderUidConfig(BlackBoxCore.getHostUid(), appConfig.buid, false);
             IBinder iBinder = asBinder();
             try {
                 iBinder.linkToDeath(new DeathRecipient() {
@@ -202,6 +216,38 @@ public class BActivityThread extends IBActivityThread.Stub {
         return mBoundApplication != null;
     }
 
+    private Service instantiateService(ClassLoader classLoader, String className) throws Exception {
+        if (BuildCompat.isPie() && mBoundApplication != null && mBoundApplication.info != null) {
+            try {
+                Object factory = Reflector.with(mBoundApplication.info).method("getAppFactory").call();
+                if (factory instanceof android.app.AppComponentFactory) {
+                    return ((android.app.AppComponentFactory) factory).instantiateService(classLoader, className, null);
+                }
+            } catch (ClassNotFoundException | InstantiationException | IllegalAccessException e) {
+                throw e;
+            } catch (Throwable e) {
+                Slog.w(TAG, "AppComponentFactory.instantiateService fallback for " + className, e);
+            }
+        }
+        return (Service) classLoader.loadClass(className).newInstance();
+    }
+
+    private BroadcastReceiver instantiateReceiver(ClassLoader classLoader, String className, Intent intent) throws Exception {
+        if (BuildCompat.isPie() && mBoundApplication != null && mBoundApplication.info != null) {
+            try {
+                Object factory = Reflector.with(mBoundApplication.info).method("getAppFactory").call();
+                if (factory instanceof android.app.AppComponentFactory) {
+                    return ((android.app.AppComponentFactory) factory).instantiateReceiver(classLoader, className, intent);
+                }
+            } catch (ClassNotFoundException | InstantiationException | IllegalAccessException e) {
+                throw e;
+            } catch (Throwable e) {
+                Slog.w(TAG, "AppComponentFactory.instantiateReceiver fallback for " + className, e);
+            }
+        }
+        return (BroadcastReceiver) classLoader.loadClass(className).newInstance();
+    }
+
     public Service createService(ServiceInfo serviceInfo, IBinder token) {
         if (!BActivityThread.currentActivityThread().isInit()) {
             BActivityThread.currentActivityThread().bindApplication(serviceInfo.packageName, serviceInfo.processName);
@@ -209,7 +255,7 @@ public class BActivityThread extends IBActivityThread.Stub {
         ClassLoader classLoader = BRLoadedApk.get(mBoundApplication.info).getClassLoader();
         Service service;
         try {
-            service = (Service) classLoader.loadClass(serviceInfo.name).newInstance();
+            service = instantiateService(classLoader, serviceInfo.name);
         } catch (ClassNotFoundException e) {
             
             if (serviceInfo.name.contains("google.android.gms") || 
@@ -264,7 +310,7 @@ public class BActivityThread extends IBActivityThread.Stub {
         ClassLoader classLoader = BRLoadedApk.get(mBoundApplication.info).getClassLoader();
         JobService service;
         try {
-            service = (JobService) classLoader.loadClass(serviceInfo.name).newInstance();
+            service = (JobService) instantiateService(classLoader, serviceInfo.name);
         } catch (ClassNotFoundException e) {
             
             if (serviceInfo.name.contains("google.android.gms") || 
@@ -317,10 +363,12 @@ public class BActivityThread extends IBActivityThread.Stub {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             final ConditionVariable conditionVariable = new ConditionVariable();
             BlackBoxCore.get().getHandler().post(() -> {
-                
-                Object bindData = createBindApplicationData(packageName, processName);
-                handleBindApplication(packageName, processName);
-                conditionVariable.open();
+                try {
+                    Object bindData = createBindApplicationData(packageName, processName);
+                    handleBindApplication(packageName, processName);
+                } finally {
+                    conditionVariable.open();
+                }
             });
             conditionVariable.block();
         } else {
@@ -358,12 +406,17 @@ public class BActivityThread extends IBActivityThread.Stub {
     public synchronized void handleBindApplication(String packageName, String processName) {
         if (isInit())
             return;
+        GuestLaunchTrace.record("bind_application_started", null);
         try {
             CrashHandler.create();
         } catch (Throwable ignored) {
         }
 
-        PackageInfo packageInfo = BlackBoxCore.getBPackageManager().getPackageInfo(packageName, PackageManager.GET_PROVIDERS, BActivityThread.getUserId());
+        PackageInfo packageInfo = BlackBoxCore.getBPackageManager().getPackageInfo(
+                packageName,
+                PackageManager.GET_PROVIDERS | PackageManager.GET_META_DATA,
+                BActivityThread.getUserId()
+        );
         ApplicationInfo applicationInfo = packageInfo.applicationInfo;
         if (packageInfo.providers == null) {
             packageInfo.providers = new ProviderInfo[]{};
@@ -372,7 +425,14 @@ public class BActivityThread extends IBActivityThread.Stub {
 
         Object boundApplication = BRActivityThread.get(BlackBoxCore.mainThread()).mBoundApplication();
 
+        GuestLaunchTrace.record("native_hooks_started", null);
+        NativeCore.init(Build.VERSION.SDK_INT);
+        NativeCore.updateBinderUidConfig(BlackBoxCore.getHostUid(), getBUid(), false);
+        IOCore.get().enableRedirect(packageName, applicationInfo);
+        GuestLaunchTrace.record("virtual_io_ready", null);
+
         Context packageContext = createPackageContext(applicationInfo);
+        GuestLaunchTrace.record("package_context_ready", null);
         Object loadedApk = BRContextImpl.get(packageContext).mPackageInfo();
         BRLoadedApk.get(loadedApk)._set_mSecurityViolation(false);
         
@@ -389,7 +449,10 @@ public class BActivityThread extends IBActivityThread.Stub {
             }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            WebView.setDataDirectorySuffix(getUserId() + ":" + packageName + ":" + processName);
+            try {
+                WebView.setDataDirectorySuffix(getUserId() + ":" + packageName + ":" + processName);
+            } catch (Throwable ignored) {
+            }
         }
 
         VirtualRuntime.setupRuntime(processName, applicationInfo);
@@ -398,10 +461,6 @@ public class BActivityThread extends IBActivityThread.Stub {
         if (BuildCompat.isS()) {
             BRCompatibility.get().setTargetSdkVersion(applicationInfo.targetSdkVersion);
         }
-
-        NativeCore.init(Build.VERSION.SDK_INT);
-        assert packageContext != null;
-        IOCore.get().enableRedirect(packageContext);
 
         AppBindData bindData = new AppBindData();
         bindData.appInfo = applicationInfo;
@@ -425,6 +484,7 @@ public class BActivityThread extends IBActivityThread.Stub {
         }
         Application application;
         try {
+            top.niunaijun.blackbox.bridge.GuestBridgePlugins.installForGuestProcess();
             onBeforeCreateApplication(packageName, processName, packageContext);
             
             
@@ -450,10 +510,9 @@ public class BActivityThread extends IBActivityThread.Stub {
                 if (application == null) {
                     Slog.w(TAG, "Creating minimal application context as fallback");
                     try {
-                        
-                        application = (Application) packageContext;
+                        application = createMinimalApplication(packageContext, packageName);
                         if (application == null) {
-                            Slog.e(TAG, "Even package context is null, this is critical");
+                            Slog.e(TAG, "Even fallback minimal application is null, this is critical");
                             throw new RuntimeException("Unable to create application context");
                         }
                     } catch (Exception contextException) {
@@ -468,18 +527,23 @@ public class BActivityThread extends IBActivityThread.Stub {
                 throw new RuntimeException("Unable to create application - all creation methods failed");
             }
             
+            GuestLaunchTrace.record("application_created", application.getClass().getName());
             mInitialApplication = application;
             BRActivityThread.get(BlackBoxCore.mainThread())._set_mInitialApplication(mInitialApplication);
             ContextCompat.fix((Context) BRActivityThread.get(BlackBoxCore.mainThread()).getSystemContext());
             ContextCompat.fix(mInitialApplication);
             installProviders(mInitialApplication, bindData.processName, bindData.providers);
 
+            GuestLaunchTrace.record("providers_installed", null);
             onBeforeApplicationOnCreate(packageName, processName, application);
+            GuestLaunchTrace.record("application_on_create_started", application.getClass().getName());
             AppInstrumentation.get().callApplicationOnCreate(application);
+            GuestLaunchTrace.record("application_on_create_finished", application.getClass().getName());
             onAfterApplicationOnCreate(packageName, processName, application);
 
             HookManager.get().checkEnv(HCallbackProxy.class);
         } catch (Exception e) {
+            GuestLaunchTrace.record("application_bind_failed", e.getClass().getName());
             Slog.e(TAG, "Critical error in handleBindApplication", e);
             throw new RuntimeException("Unable to makeApplication", e);
         }
@@ -894,10 +958,11 @@ public class BActivityThread extends IBActivityThread.Stub {
     private void installProvidersWithErrorHandling(Context context, String processName, List<ProviderInfo> providers) {
         long origId = Binder.clearCallingIdentity();
         try {
-            for (ProviderInfo providerInfo : providers) {
+            List<ProviderInfo> sortedProviders = new ArrayList<>(providers);
+            Collections.sort(sortedProviders, (a, b) -> Integer.compare(b.initOrder, a.initOrder));
+            for (ProviderInfo providerInfo : sortedProviders) {
                 try {
-                    if (processName.equals(providerInfo.processName) ||
-                            providerInfo.processName.equals(context.getPackageName()) || providerInfo.multiprocess) {
+                    if (processName.equals(providerInfo.processName) || providerInfo.multiprocess) {
                         installProvider(BlackBoxCore.mainThread(), context, providerInfo, null);
                     }
                 } catch (SecurityException se) {
@@ -1018,18 +1083,20 @@ public class BActivityThread extends IBActivityThread.Stub {
     private void installProviders(Context context, String processName, List<ProviderInfo> provider) {
         long origId = Binder.clearCallingIdentity();
         try {
-            for (ProviderInfo providerInfo : provider) {
+            List<ProviderInfo> sortedProviders = new ArrayList<>(provider);
+            Collections.sort(sortedProviders, (a, b) -> Integer.compare(b.initOrder, a.initOrder));
+            for (ProviderInfo providerInfo : sortedProviders) {
                 try {
                     // Skip known anti-virtual-environment detection providers.
                     if (providerInfo.name != null && isAntiDetectProvider(providerInfo.name)) {
                         Slog.w(TAG, "Skipping anti-detect ContentProvider: " + providerInfo.name);
                         continue;
                     }
-                    if (processName.equals(providerInfo.processName) ||
-                            providerInfo.processName.equals(context.getPackageName()) || providerInfo.multiprocess) {
+                    if (processName.equals(providerInfo.processName) || providerInfo.multiprocess) {
                         installProvider(BlackBoxCore.mainThread(), context, providerInfo, null);
                     }
-                } catch (Throwable ignored) {
+                } catch (Throwable e) {
+                    Slog.w(TAG, "Failed installing ContentProvider: " + providerInfo.name, e);
                 }
             }
         } finally {
@@ -1128,6 +1195,22 @@ public class BActivityThread extends IBActivityThread.Stub {
                 newIntent = intent;
             }
             Object mainThread = BlackBoxCore.mainThread();
+            if (BuildCompat.isS()) {
+                try {
+                    java.util.Map<?, ?> activities = top.niunaijun.blackbox.utils.Reflector.with(mainThread)
+                            .field("mActivities")
+                            .get();
+                    Object record = activities != null ? activities.get(token) : null;
+                    if (record != null) {
+                        top.niunaijun.blackbox.utils.Reflector.with(mainThread)
+                                .method("handleNewIntent", record.getClass(), java.util.List.class)
+                                .call(record, Collections.singletonList(newIntent));
+                        return;
+                    }
+                } catch (Throwable e) {
+                    Slog.w(TAG, "handleNewIntent S+ failed, falling back", e);
+                }
+            }
             if (BRActivityThread.get(BlackBoxCore.mainThread())._check_performNewIntents(null, null) != null) {
                 BRActivityThread.get(mainThread).performNewIntents(
                         token,
@@ -1160,7 +1243,7 @@ public class BActivityThread extends IBActivityThread.Stub {
                 ClassLoader classLoader = baseContext.getClassLoader();
                 intent.setExtrasClassLoader(classLoader);
 
-                mReceiver = (BroadcastReceiver) classLoader.loadClass(activityInfo.name).newInstance();
+                mReceiver = instantiateReceiver(classLoader, activityInfo.name, intent);
                 BRBroadcastReceiver.get(mReceiver).setPendingResult(pendingResult);
                 mReceiver.onReceive(baseContext, intent);
                 BroadcastReceiver.PendingResult finish = BRBroadcastReceiver.get(mReceiver).getPendingResult();
