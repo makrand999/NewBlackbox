@@ -173,7 +173,7 @@ MCP clients can list devices, manage leases, queue bridge commands, poll operati
 
 Install the single BlackBox APK. In **BlackBox → Settings → Android test runner → Configure VPS connection**, enter the VPS base URL and the device enrollment password. Tap **Connect**. BlackBox registers its Android Keystore public key and saves the returned device ID. Subsequent connections use signed challenges, and the password can be left blank for the saved VPS.
 
-Return to the test runner and tap **Arm runner**. On dedicated lab devices you can enable **Dedicated lab mode (keep screen awake & dim)**, **Auto-arm on startup / reboot**, and **Grant background launch (Overlay)** (`SYSTEM_ALERT_WINDOW`) so the device can launch and re-launch guest APKs unattended across guest exits, updates, and reboots.
+Return to the test runner and tap **Arm runner** if it is disarmed. On dedicated lab devices, use **Lab settings** to enable **Keep screen awake**, enable **Auto-arm on startup and reboot**, and grant the overlay permission under **Background launch** (`SYSTEM_ALERT_WINDOW`). These settings let the device launch and re-launch guest APKs unattended across guest exits, updates, and reboots.
 
 ### Autonomous testing capabilities
 

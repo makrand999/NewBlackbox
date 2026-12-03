@@ -1,7 +1,7 @@
 package top.niunaijun.blackboxa.bridge
 
-import android.app.Activity
 import android.content.Intent
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -9,26 +9,35 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.view.WindowManager
-import android.widget.Button
-import android.widget.CheckBox
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
 import top.niunaijun.blackbox.bridge.BridgePolicy
+import top.niunaijun.blackboxa.R
+import top.niunaijun.blackboxa.databinding.ActivityBridgeRunnerBinding
+import top.niunaijun.blackboxa.view.base.BaseActivity
 
-class BridgeRunnerActivity : Activity() {
+class BridgeRunnerActivity : BaseActivity() {
     private val handler = Handler(Looper.getMainLooper())
-    private lateinit var statusView: TextView
-    private lateinit var keepAwakeBox: CheckBox
-    private lateinit var autoArmBox: CheckBox
+    private val prefs by lazy { getSharedPreferences(EnrollmentActivity.SETTINGS, MODE_PRIVATE) }
+    private lateinit var binding: ActivityBridgeRunnerBinding
+    private var displayedArmed: Boolean? = null
 
     private val refresh = object : Runnable {
         override fun run() {
             val armed = TransportService.isRunnerArmed()
-            BridgePolicy.setRunnerVisible(this@BridgeRunnerActivity, armed)
-            updateStatusText()
-            applyWindowFlags(armed)
-            if (armed) handler.postDelayed(this, 1500)
+            val armedChanged = displayedArmed != armed
+            if (armed || armedChanged) {
+                BridgePolicy.setRunnerVisible(this@BridgeRunnerActivity, armed)
+            }
+            if (armedChanged) {
+                displayedArmed = armed
+                binding.runnerState.setText(if (armed) R.string.runner_armed else R.string.runner_disarmed)
+                binding.runnerSummary.setText(
+                    if (armed) R.string.runner_armed_summary else R.string.runner_disarmed_summary
+                )
+                binding.runnerAction.setText(if (armed) R.string.runner_disarm else R.string.runner_arm)
+                applyWindowFlags(armed)
+            }
+            updateConnectionStatus()
+            handler.postDelayed(this, 1500)
         }
     }
 
@@ -38,108 +47,75 @@ class BridgeRunnerActivity : Activity() {
             finish()
             return
         }
-        title = "Android test runner"
-        val prefs = getSharedPreferences(EnrollmentActivity.SETTINGS, MODE_PRIVATE)
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            val inset = (16 * resources.displayMetrics.density).toInt()
-            setPadding(inset, inset, inset, inset)
+        binding = ActivityBridgeRunnerBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+        initToolbar(binding.toolbarLayout.toolbar, R.string.test_runner, true)
+
+        binding.runnerAction.setOnClickListener {
+            setRunnerArmed(displayedArmed != true)
         }
-        statusView = TextView(this)
-        val activate = Button(this).apply {
-            text = "Arm runner"
-            setOnClickListener {
-                TransportService.armRunner()
-                ensureTransportStarted()
-                handler.removeCallbacks(refresh)
-                refresh.run()
-            }
-        }
-        val disarm = Button(this).apply {
-            text = "Disarm runner"
-            setOnClickListener {
-                TransportService.disarmRunner()
-                handler.removeCallbacks(refresh)
-                BridgePolicy.setRunnerVisible(this@BridgeRunnerActivity, false)
-                applyWindowFlags(false)
-                updateStatusText()
-            }
-        }
-        keepAwakeBox = CheckBox(this).apply {
-            text = "Dedicated lab mode (keep screen awake & dim)"
+        binding.keepAwake.apply {
             isChecked = prefs.getBoolean("lab_keep_awake", false)
             setOnCheckedChangeListener { _, checked ->
                 prefs.edit().putBoolean("lab_keep_awake", checked).apply()
                 applyWindowFlags(TransportService.isRunnerArmed())
-                updateStatusText()
             }
         }
-        autoArmBox = CheckBox(this).apply {
-            text = "Auto-arm on startup / reboot"
+        binding.autoArm.apply {
             isChecked = prefs.getBoolean("lab_auto_arm", true)
             setOnCheckedChangeListener { _, checked ->
                 prefs.edit().putBoolean("lab_auto_arm", checked).apply()
-                if (checked) {
-                    TransportService.armRunner()
-                    ensureTransportStarted()
-                    handler.removeCallbacks(refresh)
-                    refresh.run()
-                } else {
-                    updateStatusText()
-                }
+                if (checked) setRunnerArmed(true)
             }
         }
-        val overlay = Button(this).apply {
-            text = "Grant background launch (Overlay)"
-            setOnClickListener {
-                startActivity(
-                    Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:$packageName")
-                    )
+        binding.manageOverlay.setOnClickListener {
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
                 )
-            }
+            )
         }
-        val connection = Button(this).apply {
-            text = "Configure VPS connection"
-            setOnClickListener {
-                startActivity(Intent(this@BridgeRunnerActivity, EnrollmentActivity::class.java))
-            }
+        binding.configureVps.setOnClickListener {
+            startActivity(Intent(this, EnrollmentActivity::class.java))
         }
-        layout.addView(statusView)
-        layout.addView(connection)
-        layout.addView(activate)
-        layout.addView(disarm)
-        layout.addView(keepAwakeBox)
-        layout.addView(autoArmBox)
-        layout.addView(overlay)
-        val scroll = ScrollView(this).apply { addView(layout) }
-        setContentView(scroll)
-        updateStatusText()
     }
 
     override fun onResume() {
         super.onResume()
-        val armed = TransportService.isRunnerArmed()
-        applyWindowFlags(armed)
-        updateStatusText()
-        if (armed) {
-            handler.removeCallbacks(refresh)
-            refresh.run()
-        }
+        if (!::binding.isInitialized) return
+
+        val overlayGranted = Settings.canDrawOverlays(this)
+        binding.overlayStatus.setText(
+            if (overlayGranted) R.string.runner_permission_granted else R.string.runner_permission_missing
+        )
+        binding.manageOverlay.setText(
+            if (overlayGranted) R.string.runner_manage_permission else R.string.runner_grant_permission
+        )
+        refresh.run()
     }
 
     override fun onPause() {
         handler.removeCallbacks(refresh)
-        BridgePolicy.setRunnerVisible(this, false)
+        if (::binding.isInitialized) BridgePolicy.setRunnerVisible(this, false)
         super.onPause()
     }
 
     private fun isEnrolled(): Boolean {
-        val prefs = getSharedPreferences(EnrollmentActivity.SETTINGS, MODE_PRIVATE)
         val endpoint = prefs.getString("endpoint", "") ?: ""
         val deviceId = prefs.getString("device_id", "") ?: ""
         return EnrollmentActivity.validEndpoint(endpoint) != null && deviceId.isNotEmpty()
+    }
+
+    private fun setRunnerArmed(armed: Boolean) {
+        if (armed) {
+            TransportService.armRunner()
+            ensureTransportStarted()
+        } else {
+            TransportService.disarmRunner()
+        }
+        handler.removeCallbacks(refresh)
+        refresh.run()
     }
 
     private fun ensureTransportStarted() {
@@ -150,7 +126,6 @@ class BridgeRunnerActivity : Activity() {
     }
 
     private fun applyWindowFlags(armed: Boolean) {
-        val prefs = getSharedPreferences(EnrollmentActivity.SETTINGS, MODE_PRIVATE)
         val keepAwake = prefs.getBoolean("lab_keep_awake", false)
         if (keepAwake) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -174,31 +149,23 @@ class BridgeRunnerActivity : Activity() {
         window.attributes = params
     }
 
-    private fun updateStatusText() {
-        val prefs = getSharedPreferences(EnrollmentActivity.SETTINGS, MODE_PRIVATE)
-        val armed = TransportService.isRunnerArmed()
-        val overlayGranted = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && Settings.canDrawOverlays(this)
-        val keepAwake = prefs.getBoolean("lab_keep_awake", false)
-        val autoArm = prefs.getBoolean("lab_auto_arm", true)
-        val adbAddress = TransportService.getAdbListenAddress()
+    private fun updateConnectionStatus() {
+        val enrolled = getString(if (isEnrolled()) R.string.runner_vps_enrolled else R.string.runner_vps_not_enrolled)
         val vpsStatus = TransportService.getVpsStatus()
-        statusView.text = buildString {
-            append(if (armed) "Runner armed." else "Runner disarmed.")
-            append(" VPS enrolled: ").append(if (isEnrolled()) "yes" else "no")
-            if (vpsStatus.isNotEmpty()) {
-                append("\nVPS: ").append(vpsStatus)
-            }
-            append("\nTailscale ADB: ").append(
-                if (adbAddress.isNotEmpty()) "adb connect $adbAddress" else "waiting for Tailscale"
-            )
-            append("\nBackground launch (Overlay): ").append(if (overlayGranted) "granted" else "not granted")
-            append("\nDedicated lab keep-awake: ").append(if (keepAwake) "on" else "off")
-            append("\nAuto-arm on boot/startup: ").append(if (autoArm) "on" else "off")
-            if (armed) {
-                append("\nAgents can install, launch, and test apps autonomously.")
-            } else {
-                append("\nTap Arm runner to let VPS or Tailscale ADB agents test apps in BlackBox.")
-            }
+        val vpsText = if (vpsStatus.isEmpty()) enrolled else getString(R.string.runner_vps_status, enrolled, vpsStatus)
+        if (binding.vpsStatus.text != vpsText) binding.vpsStatus.text = vpsText
+
+        val adbAddress = TransportService.getAdbListenAddress()
+        val hasCommand = adbAddress.isNotEmpty()
+        val adbText = if (hasCommand) {
+            getString(R.string.runner_adb_command, adbAddress)
+        } else {
+            getString(R.string.runner_tailscale_waiting)
+        }
+        if (binding.adbStatus.text.toString() != adbText) {
+            binding.adbStatus.typeface = if (hasCommand) Typeface.MONOSPACE else Typeface.DEFAULT
+            binding.adbStatus.setTextIsSelectable(hasCommand)
+            binding.adbStatus.text = adbText
         }
     }
 }
