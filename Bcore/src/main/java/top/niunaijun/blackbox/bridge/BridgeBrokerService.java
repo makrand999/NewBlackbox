@@ -85,6 +85,7 @@ public final class BridgeBrokerService extends Service {
     private File activeApkDir;
     private File activeApk;
     private BridgeSnapshot.NamedSnapshotStore namedSnapshots;
+    private BridgeDisplay headlessDisplay;
     private String leaseId;
     private long leaseGeneration;
     private long leaseDeadline;
@@ -228,20 +229,31 @@ public final class BridgeBrokerService extends Service {
         return GuestBridgeUi.value(new JSONObject().put("recovered", !quarantined).put("quarantined", quarantined));
     }
 
-    private JSONArray unreadyReasons(boolean localArmed) {
+    private JSONArray unreadyReasons(boolean localArmed, boolean headless) {
         JSONArray reasons = new JSONArray();
         if (quarantined) reasons.put("quarantined");
-        PowerManager power = getSystemService(PowerManager.class);
-        if (power == null || !power.isInteractive()) reasons.put("screen_off");
-        KeyguardManager keyguard = getSystemService(KeyguardManager.class);
-        if (keyguard == null || keyguard.isDeviceLocked()) reasons.put("device_locked");
+        if (headless) {
+            if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_ACTIVITIES_ON_SECONDARY_DISPLAYS)
+                    || (headlessDisplay != null && !headlessDisplay.available())) {
+                reasons.put("headless_display_unavailable");
+            } else if (leaseId == null && !BridgePolicy.runnerVisible(this)
+                    && !BridgePolicy.canLaunchInBackground(this)) {
+                reasons.put("background_launch_unavailable");
+            }
+        } else {
+            PowerManager power = getSystemService(PowerManager.class);
+            if (power == null || !power.isInteractive()) reasons.put("screen_off");
+            KeyguardManager keyguard = getSystemService(KeyguardManager.class);
+            if (keyguard == null || keyguard.isDeviceLocked()) reasons.put("device_locked");
+        }
         if (!localArmed) reasons.put("not_armed");
         return reasons;
     }
 
     private Bundle status(JSONObject params) throws Exception {
         boolean localArmed = params.optBoolean("local_armed");
-        JSONArray reasons = unreadyReasons(localArmed);
+        boolean headless = leaseId == null ? params.optBoolean("headless") : headlessDisplay != null;
+        JSONArray reasons = unreadyReasons(localArmed, headless);
         boolean ready = reasons.length() == 0;
         JSONArray pendingEvents = new JSONArray();
         long cursor = leaseId != null && leaseId.equals(params.optString("lease_id")) ?
@@ -249,6 +261,7 @@ public final class BridgeBrokerService extends Service {
         for (JSONObject event : events) if (event.optLong("sequence") > cursor) pendingEvents.put(event);
         JSONObject value = new JSONObject()
                 .put("ready", ready)
+                .put("headless", headless)
                 .put("unready_reasons", reasons)
                 .put("quarantined", quarantined)
                 .put("can_launch_background", BridgePolicy.canLaunchInBackground(this))
@@ -266,6 +279,10 @@ public final class BridgeBrokerService extends Service {
         return keyguard != null && !keyguard.isDeviceLocked() && power != null && power.isInteractive();
     }
 
+    private boolean uiDisplayAvailable() {
+        return headlessDisplay == null ? unlocked() : headlessDisplay.available();
+    }
+
     private boolean hasGuestWindow() {
         if (packageName == null || userId < 0 || observedGuest == null || !observedGuest.isBinderAlive()) return false;
         Bundle result = guest("status", new JSONObject(), SystemClock.elapsedRealtime() + 200);
@@ -276,12 +293,23 @@ public final class BridgeBrokerService extends Service {
         String requested = params.getString("lease_id");
         long generation = params.getLong("lease_generation");
         if (leaseId != null && matches(params)) return accepted();
-        if (leaseId != null || quarantined || !unlocked() || !params.optBoolean("local_armed")) {
+        boolean headless = params.optBoolean("headless");
+        if (leaseId != null || unreadyReasons(params.optBoolean("local_armed"), headless).length() != 0) {
             return GuestBridgeUi.error("device_not_ready");
+        }
+        long expires = deadline(params);
+        if (headless) {
+            try {
+                headlessDisplay = new BridgeDisplay(this);
+                headlessDisplay.keepCpuAwake(expires - SystemClock.elapsedRealtime());
+            } catch (RuntimeException unavailable) {
+                releaseDisplay();
+                return GuestBridgeUi.error("headless_display_unavailable");
+            }
         }
         leaseId = requested;
         leaseGeneration = generation;
-        leaseDeadline = deadline(params);
+        leaseDeadline = expires;
         operations.clear();
         latestAnr = null;
         latestFailureBundle = null;
@@ -292,14 +320,22 @@ public final class BridgeBrokerService extends Service {
         eventSequence = 0;
         logSequence = 0;
         guestGeneration = 0;
-        persistLease();
+        try {
+            persistLease();
+        } catch (Exception failure) {
+            releaseDisplay();
+            leaseId = null;
+            throw failure;
+        }
         log("lease.opened");
         return accepted();
     }
 
     private Bundle renew(JSONObject params) throws Exception {
         if (!matches(params) || SystemClock.elapsedRealtime() >= leaseDeadline) return GuestBridgeUi.error("lease_lost");
-        leaseDeadline = deadline(params);
+        long expires = deadline(params);
+        if (headlessDisplay != null) headlessDisplay.keepCpuAwake(expires - SystemClock.elapsedRealtime());
+        leaseDeadline = expires;
         return accepted();
     }
 
@@ -315,9 +351,10 @@ public final class BridgeBrokerService extends Service {
 
     private Bundle close(JSONObject params) throws Exception {
         if (leaseId != null && !matches(params)) return GuestBridgeUi.error("lease_lost");
+        boolean headless = headlessDisplay != null;
         if (leaseId != null) cleanup();
         if (quarantined && leaseId == null) recover();
-        return GuestBridgeUi.value(new JSONObject().put("cleaned", !quarantined && leaseId == null));
+        return GuestBridgeUi.value(new JSONObject().put("cleaned", !quarantined && leaseId == null).put("headless", headless));
     }
 
     private boolean matches(JSONObject params) {
@@ -402,10 +439,12 @@ public final class BridgeBrokerService extends Service {
             case "scroll_to": return scrollTo(args, operationDeadline);
             case "run_steps": return runSteps(args, params, operationDeadline);
 
-            case "get_ui_tree": case "tap": case "long_press": case "type": case "set_text":
-            case "key": case "swipe": case "screenshot":
             case "memory_list": case "memory_dump": case "memory_read": case "memory_write":
                 if (!unlocked()) return GuestBridgeUi.error("device_not_ready");
+                // Fall through to the guest operation handler.
+            case "get_ui_tree": case "tap": case "long_press": case "type": case "set_text":
+            case "key": case "swipe": case "screenshot":
+                if (!uiDisplayAvailable()) return GuestBridgeUi.error("device_not_ready");
                 Bundle result = guest(command, args, operationDeadline);
                 String err = result.getString("error");
                 if (err == null) {
@@ -804,7 +843,7 @@ public final class BridgeBrokerService extends Service {
 
     private Bundle attachApp(JSONObject args, long deadline) throws Exception {
         if (!unlocked()) return GuestBridgeUi.error("device_not_ready");
-        if (BridgePolicy.isTestUser(userId)) return GuestBridgeUi.error("operation_conflict");
+        if (headlessDisplay != null || BridgePolicy.isTestUser(userId)) return GuestBridgeUi.error("operation_conflict");
         int targetUser = args.getInt("user_id");
         String targetPackage = args.getString("package_name");
         if (targetUser < 0 || BridgePolicy.isTestUser(targetUser)
@@ -929,6 +968,9 @@ public final class BridgeBrokerService extends Service {
         if (!BridgePolicy.isTestUser(next)) throw new IllegalStateException("Virtual test users exhausted");
         BridgePolicy.write(directory, "next-user", new JSONObject().put("id", next + 1));
         userId = next;
+        if (headlessDisplay != null) {
+            BActivityManagerService.get().setTestDisplay(userId, headlessDisplay.display());
+        }
         persistLease();
         if (BlackBoxCore.get().createUser(userId) == null) throw new IllegalStateException("Could not create test user");
     }
@@ -975,7 +1017,7 @@ public final class BridgeBrokerService extends Service {
 
     private Bundle launch(JSONObject args, long deadline) throws Exception {
         if (packageName == null || userId < 0 || !BlackBoxCore.get().isInstalled(packageName, userId)
-                || !unlocked()
+                || !uiDisplayAvailable()
                 || (!BridgePolicy.runnerVisible(this) && !hasGuestWindow() && !BridgePolicy.canLaunchInBackground(this))) {
             return GuestBridgeUi.error("device_not_ready");
         }
@@ -998,23 +1040,39 @@ public final class BridgeBrokerService extends Service {
             target.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK);
         }
         latestAnr = null;
-        BlackBoxCore.get().startActivity(target, userId);
+        if (headlessDisplay != null) {
+            try {
+                BActivityManagerService.get().startActivity(target, userId);
+            } catch (RuntimeException rejected) {
+                return GuestBridgeUi.error("headless_launch_failed");
+            }
+        } else {
+            BlackBoxCore.get().startActivity(target, userId);
+        }
         log("guest.launch_requested");
 
-        if (!args.optBoolean("wait_for_window", true)) {
+        if (headlessDisplay == null && !args.optBoolean("wait_for_window", true)) {
             return GuestBridgeUi.value(new JSONObject().put("launched", true).put("guest_generation", guestGeneration));
         }
-        while (SystemClock.elapsedRealtime() < deadline && unlocked()) {
+        while (SystemClock.elapsedRealtime() < deadline && uiDisplayAvailable()) {
             Bundle status = guest("status", new JSONObject(), Math.min(deadline, SystemClock.elapsedRealtime() + 300));
             String failure = status.getString("error");
             if (failure == null) {
                 recordUiSummaryFromBundle(status);
                 JSONObject result = new JSONObject(status.getString("json")).put("guest_generation", guestGeneration);
+                if (headlessDisplay != null) result.put("launched", true);
                 emit("guest.ready");
                 return GuestBridgeUi.value(result);
             }
+            if ("wrong_display".equals(failure)) {
+                stopGuest(deadline);
+                return status;
+            }
             if ("guest_ui_unavailable".equals(failure) || "guest_exited".equals(failure)) return status;
             SystemClock.sleep(100);
+        }
+        if (headlessDisplay != null && !headlessDisplay.available()) {
+            return GuestBridgeUi.error("headless_display_unavailable");
         }
         log("guest.launch_unconfirmed");
         return GuestBridgeUi.error("outcome_unknown");
@@ -1091,7 +1149,7 @@ public final class BridgeBrokerService extends Service {
     }
 
     private Bundle waitFor(JSONObject args, long deadline) throws Exception {
-        if (!unlocked()) return GuestBridgeUi.error("device_not_ready");
+        if (!uiDisplayAvailable()) return GuestBridgeUi.error("device_not_ready");
         long timeoutMs = Math.max(100, Math.min(60_000, args.optInt("timeout_ms", 10_000)));
         long waitDeadline = Math.min(deadline, SystemClock.elapsedRealtime() + timeoutMs);
         int pollMs = Math.max(50, Math.min(2000, args.optInt("poll_ms", 200)));
@@ -1102,7 +1160,7 @@ public final class BridgeBrokerService extends Service {
         long stableSince = started;
         String lastHash = null;
 
-        while (SystemClock.elapsedRealtime() < waitDeadline && unlocked()) {
+        while (SystemClock.elapsedRealtime() < waitDeadline && uiDisplayAvailable()) {
             long stepBudget = Math.min(waitDeadline, SystemClock.elapsedRealtime() + 800);
             Bundle reply = guest("find_node", args, stepBudget);
             String err = reply.getString("error");
@@ -1142,7 +1200,7 @@ public final class BridgeBrokerService extends Service {
     }
 
     private Bundle scrollTo(JSONObject args, long deadline) throws Exception {
-        if (!unlocked()) return GuestBridgeUi.error("device_not_ready");
+        if (!uiDisplayAvailable()) return GuestBridgeUi.error("device_not_ready");
         int maxSwipes = Math.max(1, Math.min(20, args.optInt("max_swipes", 6)));
         String direction = args.optString("direction", "down");
 
@@ -1232,7 +1290,7 @@ public final class BridgeBrokerService extends Service {
     }
 
     private Bundle runSteps(JSONObject args, JSONObject params, long deadline) throws Exception {
-        if (!unlocked()) return GuestBridgeUi.error("device_not_ready");
+        if (!uiDisplayAvailable()) return GuestBridgeUi.error("device_not_ready");
         JSONArray steps = args.getJSONArray("steps");
         boolean stopOnError = args.optBoolean("stop_on_error", true);
         boolean captureOnFailure = args.optBoolean("capture_on_failure", true);
@@ -1350,6 +1408,7 @@ public final class BridgeBrokerService extends Service {
         request.putString("command", command);
         request.putString("args", args.toString());
         request.putLong("deadline", deadline);
+        if (headlessDisplay != null) request.putInt("display_id", headlessDisplay.display().getDisplayId());
         request.putBinder("guest_token", record);
         return record.bActivityThread.bridgeUi(request);
     }
@@ -1530,9 +1589,20 @@ public final class BridgeBrokerService extends Service {
         return cleaned;
     }
 
+    private void releaseDisplay() {
+        BridgeDisplay display = headlessDisplay;
+        headlessDisplay = null;
+        if (display != null) display.close();
+    }
+
     private void cleanup() {
         logCollector.reset();
-        quarantined = !clearUser();
+        quarantined = true;
+        try {
+            quarantined = !clearUser();
+        } finally {
+            releaseDisplay();
+        }
         if (quarantined) return;
         FileUtils.deleteDir(activeApkDir);
         new AtomicFile(new File(directory, "lease")).delete();

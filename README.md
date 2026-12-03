@@ -1,27 +1,22 @@
-# BlackBox - Virtual Engine
+# NewBlackbox - Distributed Android Testing Bridge
 
-<p align="center">
-  <img src="assets/usage.gif" alt="BlackBox Banner" width="100%"/>
-</p>
-
-BlackBox is a virtual engine that allows you to clone and run virtual applications on Android devices without installing APKs. This project works on Android 5.0 to 14.0+ and supports multiple architectures (ARM64, ARMv7, x86).
+NewBlackbox is a rootless Android virtualization engine and distributed testing bridge. It enables physical Android devices (Android 10+) to run agent-selected test APKs inside isolated virtual profiles, connected over an outbound transport to a Node.js control plane.
 
 ## Overview
 
-This enhanced edition includes bug fixes, stability improvements, and Android 14+ compatibility tailored for modern devices.
+This fork repurposes BlackBox into a self-hosted remote Android testing runner:
 
-### Key Features
+*   **Integrated Test Bridge**: Runs a foreground transport service (`app`) paired with an app-private Binder broker in `Bcore` (`:black`) and isolated guest processes (`:pN`).
+*   **Node Control Plane**: Includes a VPS-side control plane (`control-plane/`) for device registry, lease management, artifact grants, and agent HTTP APIs.
+*   **Virtual App Execution**: Installs and launches test APKs in reserved virtual users without root access.
+*   **UI & Input Automation**: Captures guest window semantics and screenshots (`PixelCopy` / view fallback) and dispatches scoped input actions.
+*   **Multi-Architecture**: Supports ARMv7a, ARM64-v8a, and x86.
 
-*   **Virtual App Cloning**: Run multiple instances of applications.
-*   **Sandboxed Environment**: Isolated process execution.
-*   **No Root Required**: Runs entirely in userspace.
-*   **Multi-Architecture**: Support for 32-bit and 64-bit apps.
-*   **Device Spoofing**: Modify device information for virtual apps.
-*   **Fake Location**: Spoof GPS coordinates.
+For the full architecture and protocol design, see [docs/distributed-android-testing-bridge.md](docs/distributed-android-testing-bridge.md).
 
 ## Requirements
 
-*   **Android Version**: Android 5.0 (API 21) or higher.
+*   **Android Version**: Android 5.0 (API 21) minimum; Android 10 (API 29) or higher required for remote testing.
 *   **RAM**: 2GB minimum recommended.
 *   **Architecture**: ARMv7a, ARM64-v8a, x86.
 
@@ -29,16 +24,20 @@ This enhanced edition includes bug fixes, stability improvements, and Android 14
 
 ### Prerequisites
 *   Android Studio (Arctic Fox or newer)
-*   JDK 17
-*   Android SDK 34+
+*   JDK 17 or JDK 21
+*   Android SDK 35
 *   NDK (Version 29.0.13846066)
+*   Node.js 24 (for `control-plane/`)
 
 ### Building from Source
 
 ```bash
 # Clone the repository
-git clone https://github.com/your-repo/NewBlackbox.git
+git clone https://github.com/makrand999/NewBlackbox.git
 cd NewBlackbox
+
+# Run Android unit tests
+./gradlew testDebugUnitTest
 
 # Build Debug APK
 ./gradlew assembleDebug
@@ -46,6 +45,16 @@ cd NewBlackbox
 # Build Release APK
 ./gradlew assembleRelease
 ```
+
+### Control Plane
+
+```bash
+cd control-plane
+npm ci
+npm test
+```
+
+## Updates
 
 Install BlackBox 4.0.1 or later once to enable updates. BlackBox checks the Nginx
 `/apks/list/` index when opened and downloads newer builds from `/apks/`.
@@ -66,18 +75,11 @@ dependencies {
 }
 ```
 
-Refer to `Docs.md` for detailed API documentation.
+Refer to `Docs.md` for core API documentation.
 
-## Troubleshooting
+## Underlying Open-Source Projects
 
-*   **App Crashes**: Check logcat for UID mismatches or permission errors.
-*   **Installation Failures**: Verify potential architecture mismatches or storage permissions.
-*   **Android 15**: Ensure you are using the latest build which handles stricter security policies.
-
-## Credits
-
-*   **Main Developer**: ALEX502
-*   **Original Framework**: VirtualApp, VirtualAPK
+*   **Virtualization Framework**: VirtualApp, VirtualAPK, BlackBox
 *   **Native Hooks**: Dobby, xDL
 *   **Reflection**: BlackReflection, FreeReflection
 

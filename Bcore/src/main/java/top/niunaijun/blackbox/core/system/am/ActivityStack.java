@@ -1,6 +1,7 @@
 package top.niunaijun.blackbox.core.system.am;
 
 import android.app.ActivityManager;
+import android.app.ActivityOptions;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -8,6 +9,7 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.ResolveInfo;
 import android.content.res.Resources;
 import android.content.res.TypedArray;
+import android.hardware.display.DisplayManager;
 import android.os.Binder;
 import android.os.Bundle;
 import android.os.Handler;
@@ -17,6 +19,7 @@ import android.os.Looper;
 import android.os.Message;
 import android.os.RemoteException;
 import android.util.Log;
+import android.view.Display;
 
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -75,6 +78,26 @@ public class ActivityStack {
         mAms = (ActivityManager) BlackBoxCore.getContext().getSystemService(Context.ACTIVITY_SERVICE);
     }
 
+    // Each UserSpace has its own stack. This binding covers guest-initiated starts too.
+    private volatile int testDisplayId = Display.INVALID_DISPLAY;
+
+    int getTestDisplayId() {
+        return testDisplayId;
+    }
+
+    void setTestDisplay(Display display) {
+        testDisplayId = display.getDisplayId();
+    }
+
+    private Bundle displayOptions(Bundle original) {
+        if (testDisplayId == Display.INVALID_DISPLAY) return original;
+        DisplayManager displays = BlackBoxCore.getContext().getSystemService(DisplayManager.class);
+        if (displays.getDisplay(testDisplayId) == null) throw new IllegalStateException("Test display was removed");
+        Bundle options = original == null ? new Bundle() : new Bundle(original);
+        options.putAll(ActivityOptions.makeBasic().setLaunchDisplayId(testDisplayId).toBundle());
+        return options;
+    }
+
     public boolean containsFlag(Intent intent, int flag) {
         return (intent.getFlags() & flag) != 0;
     }
@@ -107,6 +130,7 @@ public class ActivityStack {
         Log.d(TAG, "startActivityLocked : " + resolveInfo.activityInfo);
         ActivityInfo activityInfo = resolveInfo.activityInfo;
 
+        options = displayOptions(options);
         ActivityRecord sourceRecord = findActivityRecordByToken(userId, resultTo);
         if (sourceRecord == null) {
             resultTo = null;
@@ -141,10 +165,14 @@ public class ActivityStack {
 
         
         if (taskRecord == null || taskRecord.needNewTask()) {
-            return startActivityInNewTaskLocked(userId, intent, activityInfo, resultTo, launchModeFlags);
+            return startActivityInNewTaskLocked(userId, intent, activityInfo, resultTo, launchModeFlags, options);
         }
         
-        mAms.moveTaskToFront(taskRecord.id, 0);
+        if (testDisplayId != Display.INVALID_DISPLAY) {
+            mAms.moveTaskToFront(taskRecord.id, 0, options);
+        } else {
+            mAms.moveTaskToFront(taskRecord.id, 0);
+        }
 
         boolean notStartToFront = false;
         if (clearTop || singleTop || clearTask) {
@@ -279,7 +307,7 @@ public class ActivityStack {
     }
 
     private int startActivityInNewTaskLocked(int userId, Intent intent, ActivityInfo
-            activityInfo, IBinder resultTo, int launchMode) {
+            activityInfo, IBinder resultTo, int launchMode, Bundle options) {
         ActivityRecord record = newActivityRecord(intent, activityInfo, resultTo, userId);
         Intent shadow = startActivityProcess(userId, intent, activityInfo, record);
 
@@ -288,7 +316,14 @@ public class ActivityStack {
         shadow.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         shadow.addFlags(launchMode);
 
-        BlackBoxCore.getContext().startActivity(shadow);
+        if (testDisplayId != Display.INVALID_DISPLAY) {
+            if (!mAms.isActivityStartAllowedOnDisplay(BlackBoxCore.getContext(), testDisplayId, shadow)) {
+                throw new SecurityException("Secondary display launch denied");
+            }
+            BlackBoxCore.getContext().startActivity(shadow, options);
+        } else {
+            BlackBoxCore.getContext().startActivity(shadow);
+        }
         return 0;
     }
 

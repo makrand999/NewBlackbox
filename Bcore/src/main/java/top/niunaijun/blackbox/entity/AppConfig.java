@@ -3,6 +3,7 @@ package top.niunaijun.blackbox.entity;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.Parcelable;
+import android.view.Display;
 
 
 
@@ -17,6 +18,7 @@ public class AppConfig implements Parcelable {
     public int userId;
     public int callingBUid;
     public IBinder token;
+    public int testDisplayId = Display.INVALID_DISPLAY;
 
     @Override
     public int describeContents() {
@@ -33,6 +35,7 @@ public class AppConfig implements Parcelable {
         dest.writeInt(this.userId);
         dest.writeInt(this.callingBUid);
         dest.writeStrongBinder(token);
+        dest.writeInt(testDisplayId);
     }
 
     public AppConfig() {
@@ -47,6 +50,7 @@ public class AppConfig implements Parcelable {
         this.userId = in.readInt();
         this.callingBUid = in.readInt();
         this.token = in.readStrongBinder();
+        this.testDisplayId = in.readInt();
     }
 
     public static final Parcelable.Creator<AppConfig> CREATOR = new Parcelable.Creator<AppConfig>() {

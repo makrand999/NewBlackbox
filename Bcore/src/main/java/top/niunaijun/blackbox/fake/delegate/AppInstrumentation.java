@@ -9,12 +9,15 @@ import android.content.pm.ActivityInfo;
 import android.os.Bundle;
 import android.os.PersistableBundle;
 import android.util.Log;
+import android.view.Display;
 
 import java.lang.reflect.Field;
 
 import black.android.app.BRActivity;
 import black.android.app.BRActivityThread;
 import top.niunaijun.blackbox.BlackBoxCore;
+import top.niunaijun.blackbox.entity.AppConfig;
+import top.niunaijun.blackbox.bridge.GuestBridgeUi;
 import top.niunaijun.blackbox.app.BActivityThread;
 import top.niunaijun.blackbox.fake.hook.HookManager;
 import top.niunaijun.blackbox.fake.hook.IInjectHook;
@@ -113,6 +116,16 @@ public final class AppInstrumentation extends BaseInstrumentationDelegate implem
             activity.getTheme().applyStyle(info.theme, true);
         }
         ActivityManagerCompat.setActivityOrientation(activity, info.screenOrientation);
+        AppConfig config = BActivityThread.getAppConfig();
+        if (config != null && config.testDisplayId != Display.INVALID_DISPLAY) {
+            if (activity.getWindowManager().getDefaultDisplay().getDisplayId() == config.testDisplayId) {
+                activity.setShowWhenLocked(true);
+            } else {
+                activity.setVisible(false);
+                activity.finish();
+                GuestBridgeUi.reportWrongDisplay();
+            }
+        }
     }
 
     @Override

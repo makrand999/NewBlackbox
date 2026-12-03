@@ -92,6 +92,12 @@ public final class TransportService extends Service {
     private static volatile String activeAdbAddress = "";
     private static volatile String vpsStatus = "";
 
+    static final String HEADLESS = "lab_headless";
+
+    private boolean headlessRequested() {
+        return getSharedPreferences(EnrollmentActivity.SETTINGS, MODE_PRIVATE).getBoolean(HEADLESS, false);
+    }
+
     static boolean isRunnerArmed() {
         return runnerArmed;
     }
@@ -212,7 +218,7 @@ public final class TransportService extends Service {
 
         @Override
         public Bundle status(boolean includeLocal) throws Exception {
-            JSONObject request = new JSONObject().put("local_armed", runnerArmed);
+            JSONObject request = new JSONObject().put("headless", headlessRequested()).put("local_armed", runnerArmed);
             return broker.call("status", request, null, 1500);
         }
 
@@ -277,7 +283,7 @@ public final class TransportService extends Service {
                 .put("lease_id", candidate)
                 .put("lease_generation", gen)
                 .put("ttl_s", 600)
-                .put("local_armed", runnerArmed), null, 4000);
+                .put("headless", headlessRequested()).put("local_armed", runnerArmed), null, 4000);
         String err = opened.getString("error");
         if (err != null) {
             throw new IOException(err);
@@ -626,7 +632,7 @@ public final class TransportService extends Service {
     private JSONObject brokerStatus() {
         try {
             JSONObject request = new JSONObject().put("lease_id", eventLease).put("after_event", eventCursor)
-                    .put("local_armed", runnerArmed);
+                    .put("headless", headlessRequested()).put("local_armed", runnerArmed);
             Bundle result = broker.call("status", request, null, 600);
             JSONObject state = new JSONObject(result.getString("json", "{}"));
             String activeLocal = localAdbLeaseId;
@@ -695,14 +701,14 @@ public final class TransportService extends Service {
                 if (active.send(new JSONObject().put("jsonrpc", "2.0").put("method", "device.event")
                         .put("params", event))) eventCursor = event.optLong("sequence", eventCursor);
             }
-            if (guestLeft) {
+            if (guestLeft && !state.optBoolean("headless")) {
                 maybeReturnToRunner(false);
             }
         }
     }
 
     private void maybeReturnToRunner(boolean onlyIfKeepAwake) {
-        if (!runnerArmed) return;
+        if (!runnerArmed || headlessRequested()) return;
         SharedPreferences prefs = getSharedPreferences(EnrollmentActivity.SETTINGS, MODE_PRIVATE);
         boolean keepAwake = prefs.getBoolean("lab_keep_awake", false);
         boolean overlayGranted = Build.VERSION.SDK_INT >= 23 && Settings.canDrawOverlays(this);
@@ -754,12 +760,13 @@ public final class TransportService extends Service {
         if (stopped || active != connection) return;
         if (!"device.execute".equals(method)) {
             try {
-                if ("lease.open".equals(method)) params.put("local_armed", runnerArmed);
+                if ("lease.open".equals(method)) params.put("headless", headlessRequested()).put("local_armed", runnerArmed);
                 Bundle bundle = broker.call(method, params, null, 9500);
                 String failure = bundle.getString("error");
                 if (failure == null) {
-                    success(active, id, new JSONObject(bundle.getString("json")));
-                    if ("lease.close".equals(method)) {
+                    JSONObject result = new JSONObject(bundle.getString("json"));
+                    success(active, id, result);
+                    if ("lease.close".equals(method) && !result.optBoolean("headless")) {
                         maybeReturnToRunner(true);
                     }
                 } else {
@@ -976,7 +983,7 @@ public final class TransportService extends Service {
             int code;
             switch (reason) {
                 case "lease_lost": code = -32001; break;
-                case "device_not_ready": case "no_active_window": code = -32002; break;
+                case "device_not_ready": case "no_active_window": case "headless_display_unavailable": code = -32002; break;
                 case "stale_window": case "stale_revision": code = -32003; break;
                 case "guest_exited": case "guest_hung": code = -32004; break;
                 case "deadline_exceeded": case "outcome_unknown": code = -32006; break;
@@ -991,6 +998,7 @@ public final class TransportService extends Service {
                 case "element_not_found": code = -32015; break;
                 case "snapshot_not_found": code = -32016; break;
                 case "step_failed": code = -32017; break;
+                case "headless_launch_failed": case "wrong_display":
                 case "guest_ui_unavailable": case "guest_no_launcher": code = -32005; break;
                 default: code = -32005;
             }

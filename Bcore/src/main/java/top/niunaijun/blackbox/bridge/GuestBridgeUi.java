@@ -11,6 +11,7 @@ import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.text.InputType;
+import android.view.Display;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.PixelCopy;
@@ -59,6 +60,25 @@ public final class GuestBridgeUi {
     private static final int MAX_TREE_BYTES = 180_000;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final ExecutorService ENCODER = Executors.newSingleThreadExecutor();
+
+    private static boolean wrongDisplay;
+
+    public static void reportWrongDisplay() {
+        wrongDisplay = true;
+    }
+
+    // A visible secondary-display activity can be paused while another display owns focus.
+    private static WeakReference<Activity> headlessActivity = new WeakReference<>(null);
+
+    public static void started(Activity activity) {
+        if (BActivityThread.getAppConfig() != null && BActivityThread.getAppConfig().testDisplayId != Display.INVALID_DISPLAY) {
+            headlessActivity = new WeakReference<>(activity);
+        }
+    }
+
+    public static void stopped(Activity activity) {
+        if (headlessActivity.get() == activity) headlessActivity.clear();
+    }
 
     private static WeakReference<Activity> resumed = new WeakReference<>(null);
     private static WeakReference<View> activeRootView = new WeakReference<>(null);
@@ -115,6 +135,7 @@ public final class GuestBridgeUi {
     public static void resumed(Activity activity) {
         if (BActivityThread.getAppConfig() == null) return;
         clearTraceListeners();
+        started(activity);
         resumed = new WeakReference<>(activity);
         View decor = activity.getWindow() == null ? null : activity.getWindow().peekDecorView();
         rotateWindowIfNeeded(decor);
@@ -243,7 +264,8 @@ public final class GuestBridgeUi {
                 return;
             }
             try {
-                run(command, new JSONObject(request.getString("args", "{}")), result, deadline);
+                run(command, new JSONObject(request.getString("args", "{}")), result, deadline,
+                        request.getInt("display_id", Display.INVALID_DISPLAY));
             } catch (Exception e) {
                 result.complete(error("unsupported"));
             }
@@ -341,12 +363,34 @@ public final class GuestBridgeUi {
         return root != null && root == decor ? "activity" : "dialog_or_popup";
     }
 
-    private static void run(String command, JSONObject args, CompletableFuture<Bundle> result, long deadline)
+    private static void run(String command, JSONObject args, CompletableFuture<Bundle> result, long deadline, int displayId)
             throws Exception {
-        Activity activity = resumed.get();
+        boolean headless = displayId != Display.INVALID_DISPLAY;
+        Activity activity = headless ? headlessActivity.get() : resumed.get();
         List<View> windows = visibleWindows(activity);
-        View root = findActiveRoot(activity, windows);
-        if (root == null) {
+        if (headless) {
+            if (wrongDisplay) {
+                result.complete(error("wrong_display"));
+                return;
+            }
+            View decor = activity == null || activity.getWindow() == null ? null : activity.getWindow().peekDecorView();
+            if (decor != null && decor.getDisplay() != null && decor.getDisplay().getDisplayId() != displayId) {
+                activity.finish();
+                result.complete(error("wrong_display"));
+                return;
+            }
+            windows.removeIf(view -> view.getDisplay() == null || view.getDisplay().getDisplayId() != displayId
+                    || view.getWindowVisibility() != View.VISIBLE);
+        }
+        View focused = findActiveRoot(activity, windows);
+        View root;
+        if (focused == null && headless && activity != null && !activity.isFinishing() && !windows.isEmpty()) {
+            // A private display can render without owning system-wide input focus.
+            root = windows.get(windows.size() - 1);
+        } else {
+            root = focused;
+        }
+        if (root == null || (headless && !windows.contains(root))) {
             result.complete(error("no_active_window"));
             return;
         }
@@ -359,6 +403,7 @@ public final class GuestBridgeUi {
             result.complete(value(new JSONObject().put("window_id", windowId)
                     .put("activity_name", activityName)
                     .put("window_type", wType)
+                    .put("display_id", root.getDisplay() == null ? Display.INVALID_DISPLAY : root.getDisplay().getDisplayId())
                     .put("window_count", windowCount)
                     .put("width_px", root.getWidth())
                     .put("height_px", root.getHeight())));
@@ -1281,7 +1326,7 @@ public final class GuestBridgeUi {
     private static void capture(Activity activity, View root, List<View> windows,
                                 JSONObject args, CompletableFuture<Bundle> result) {
         int width = root.getWidth(), height = root.getHeight();
-        if (isSecure(activity, root) || width <= 0 || height <= 0) {
+        if (width <= 0 || height <= 0 || isSecure(activity, root) || windows.stream().anyMatch(view -> isSecure(activity, view))) {
             result.complete(error("unsupported"));
             return;
         }

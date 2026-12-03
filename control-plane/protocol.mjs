@@ -7,6 +7,7 @@ export const screenshotLimit = 8 * 1024 * 1024;
 
 export const errorCodes = {
   lease_lost: -32001, device_not_ready: -32002, no_active_window: -32002,
+  headless_display_unavailable: -32002, headless_launch_failed: -32005, wrong_display: -32005,
   stale_window: -32003, stale_revision: -32003, guest_exited: -32004,
   guest_hung: -32004, unsupported: -32005, deadline_exceeded: -32006,
   outcome_unknown: -32006, artifact_rejected: -32007, operation_conflict: -32008,

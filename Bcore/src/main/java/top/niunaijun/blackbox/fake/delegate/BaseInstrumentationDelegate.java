@@ -366,6 +366,7 @@ public class BaseInstrumentationDelegate extends Instrumentation {
     public void callActivityOnStart(Activity activity) {
         GuestLaunchTrace.record("activity_start_started", activity.getClass().getName());
         mBaseInstrumentation.callActivityOnStart(activity);
+        top.niunaijun.blackbox.bridge.GuestBridgeUi.started(activity);
         GuestLaunchTrace.record("activity_start_finished", activity.getClass().getName());
         for (AppLifecycleCallback appLifecycleCallback : BlackBoxCore.get().getAppLifecycleCallbacks()) {
             appLifecycleCallback.onActivityStarted(activity);
@@ -391,6 +392,7 @@ public class BaseInstrumentationDelegate extends Instrumentation {
     @Override
     public void callActivityOnStop(Activity activity) {
         mBaseInstrumentation.callActivityOnStop(activity);
+        top.niunaijun.blackbox.bridge.GuestBridgeUi.stopped(activity);
         for (AppLifecycleCallback appLifecycleCallback : BlackBoxCore.get().getAppLifecycleCallbacks()) {
             appLifecycleCallback.onActivityStopped(activity);
         }

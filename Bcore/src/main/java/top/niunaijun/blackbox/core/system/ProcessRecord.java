@@ -10,6 +10,7 @@ import java.util.Arrays;
 
 import top.niunaijun.blackbox.core.IBActivityThread;
 import top.niunaijun.blackbox.entity.AppConfig;
+import top.niunaijun.blackbox.core.system.am.BActivityManagerService;
 import top.niunaijun.blackbox.proxy.ProxyManifest;
 
 public class ProcessRecord extends Binder {
@@ -54,6 +55,7 @@ public class ProcessRecord extends Binder {
         config.callingBUid = callingBUid;
         config.userId = userId;
         config.token = this;
+        config.testDisplayId = BActivityManagerService.get().getTestDisplayId(userId);
         return config;
     }
 

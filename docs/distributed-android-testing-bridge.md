@@ -173,7 +173,11 @@ MCP clients can list devices, manage leases, queue bridge commands, poll operati
 
 Install the single BlackBox APK. In **BlackBox → Settings → Android test runner → Configure VPS connection**, enter the VPS base URL and the device enrollment password. Tap **Connect**. BlackBox registers its Android Keystore public key and saves the returned device ID. Subsequent connections use signed challenges, and the password can be left blank for the saved VPS.
 
-Return to the test runner and tap **Arm runner**. On dedicated lab devices you can enable **Dedicated lab mode (keep screen awake & dim)**, **Auto-arm on startup / reboot**, and **Grant background launch (Overlay)** (`SYSTEM_ALERT_WINDOW`) so the device can launch and re-launch guest APKs unattended across guest exits, updates, and reboots.
+Return to the test runner and tap **Arm runner** if it is disarmed. On dedicated lab devices, use **Lab settings** to enable **Keep screen awake**, enable **Auto-arm on startup and reboot**, and grant the overlay permission under **Background launch** (`SYSTEM_ALERT_WINDOW`). These settings let the device launch and re-launch guest APKs unattended across guest exits, updates, and reboots.
+
+For off-screen UI runs, enable **Lab settings → Run new test sessions on a private display** before opening a lease. Arm the runner and grant **Background launch** for launches while the phone is asleep. Install the APK into the lease’s fresh test user. Headless sessions use a private 720 × 1280 display at 240 dpi and verify the guest window’s display ID before reporting a successful launch, including when `wait_for_window` is false. Changing the switch takes effect on the next lease. Closing or expiring the lease releases its display and CPU wake lock.
+
+This mode requires Android secondary-display activity support. Android or device power policy can deny the launch or suspend rendering while locked. Attaching an existing virtual user requires a foreground session. Guest requests that would open an external host activity are unsupported in headless mode. Headless mode enables screen-off guest UI operations; commands that inspect host apps, files, or memory retain their existing unlock requirements.
 
 ### Autonomous testing capabilities
 

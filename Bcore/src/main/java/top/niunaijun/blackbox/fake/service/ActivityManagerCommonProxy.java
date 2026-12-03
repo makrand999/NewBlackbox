@@ -1,5 +1,6 @@
 package top.niunaijun.blackbox.fake.service;
 
+import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
@@ -7,6 +8,7 @@ import android.content.pm.ResolveInfo;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.IBinder;
+import android.view.Display;
 
 import java.io.File;
 import java.lang.reflect.Method;
@@ -29,6 +31,12 @@ import static android.content.pm.PackageManager.GET_META_DATA;
 public class ActivityManagerCommonProxy {
     public static final String TAG = "CommonStub";
 
+    private static void requireExternalLaunchAllowed() {
+        if (BActivityThread.getAppConfig() != null && BActivityThread.getAppConfig().testDisplayId != Display.INVALID_DISPLAY) {
+            throw new ActivityNotFoundException("External activity unavailable in a private display session");
+        }
+    }
+
     @ProxyMethod("startActivity")
     public static class StartActivity extends MethodHook {
         @Override
@@ -41,6 +49,7 @@ public class ActivityManagerCommonProxy {
             
             if (AppSystemEnv.targetsHostGooglePackage(intent)
                     || intent.getParcelableExtra("_B_|_target_") != null) {
+                requireExternalLaunchAllowed();
                 return method.invoke(who, args);
             }
             if (top.niunaijun.blackbox.bridge.BridgePolicy.isTestUser(BActivityThread.getUserId())
@@ -49,6 +58,7 @@ public class ActivityManagerCommonProxy {
                 return 0;
             }
             if (ComponentUtils.isRequestInstall(intent)) {
+                requireExternalLaunchAllowed();
                 File file = FileProviderHandler.convertFile(BActivityThread.getApplication(), intent.getData());
                 
                 
@@ -99,6 +109,7 @@ public class ActivityManagerCommonProxy {
                         BActivityThread.getUserId());
                 if (resolveInfo == null) {
                     intent.setPackage(origPackage);
+                    requireExternalLaunchAllowed();
                     return method.invoke(who, args);
                 }
             }
@@ -147,6 +158,7 @@ public class ActivityManagerCommonProxy {
             Bundle options = (Bundle) args[index];
             
             if (!ComponentUtils.isSelf(intents)) {
+                requireExternalLaunchAllowed();
                 return method.invoke(who, args);
             }
 
@@ -169,6 +181,7 @@ public class ActivityManagerCommonProxy {
     public static class StartIntentSenderForResult extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            requireExternalLaunchAllowed();
             return method.invoke(who, args);
         }
     }

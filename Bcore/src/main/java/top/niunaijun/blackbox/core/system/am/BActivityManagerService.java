@@ -4,6 +4,9 @@ import android.app.ActivityManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.view.Display;
+
+import top.niunaijun.blackbox.bridge.BridgePolicy;
 import android.content.pm.ProviderInfo;
 import android.content.pm.ResolveInfo;
 import android.os.Binder;
@@ -330,6 +333,20 @@ public class BActivityManagerService extends IBActivityManagerService.Stub imple
     @Override
     public void restartProcess(String packageName, String processName, int userId) throws RemoteException {
         BProcessManagerService.get().restartAppProcess(packageName, processName, userId);
+    }
+
+    public int getTestDisplayId(int userId) {
+        if (!BridgePolicy.isTestUser(userId)) return Display.INVALID_DISPLAY;
+        return getOrCreateSpaceLocked(userId).mStack.getTestDisplayId();
+    }
+
+    /** Bound before installing any app in a newly allocated bridge user. */
+    public void setTestDisplay(int userId, Display display) {
+        if (!BridgePolicy.isTestUser(userId)) throw new IllegalArgumentException("Expected test user");
+        ActivityStack stack = getOrCreateSpaceLocked(userId).mStack;
+        synchronized (stack) {
+            stack.setTestDisplay(display);
+        }
     }
 
     @Override
