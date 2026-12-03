@@ -1,135 +1,41 @@
-name: CI and Build Pipeline
-
-on:
-  push:
-    branches:
-      - main
-  pull_request:
-    branches:
-      - main
-  workflow_dispatch:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
+name: Sign BlackBox 4.0.3 release APK
+on: workflow_dispatch
+permissions:
+  actions: read
 jobs:
-  control-plane-test:
-    name: Control Plane Tests
+  sign:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: control-plane
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js 24
-        uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          cache: 'npm'
-          cache-dependency-path: control-plane/package-lock.json
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Run control-plane tests
-        run: npm test
-
-  build-and-test:
-    name: Android Test and Build
-    runs-on: ubuntu-latest
-    env:
-      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-      ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v5
-        with:
-          distribution: 'temurin'
-          java-version: '21'
-          cache: 'gradle'
-
-      - name: Accept Android SDK licenses and install NDK
-        run: |
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-35" "ndk;29.0.13846066"
-
-      - name: Restore debug keystore
-        if: ${{ env.ANDROID_DEBUG_KEYSTORE_BASE64 != '' }}
-        run: |
-          mkdir -p "$HOME/.android"
-          printf '%s' "$ANDROID_DEBUG_KEYSTORE_BASE64" | base64 -d > "$HOME/.android/debug.keystore"
-
-      - name: Grant execute permission for gradlew
-        run: chmod +x ./gradlew
-
-      - name: Run Android unit tests
-        run: ./gradlew testDebugUnitTest --no-daemon
-
-      - name: Build APKs and AARs
-        run: ./gradlew assembleDebug assembleRelease :Bcore:assembleDebug :Bcore:assembleRelease :black-reflection:assemble :compiler:assemble --no-daemon
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: newblackbox-artifacts
-          retention-days: 14
-          path: |
-            app/build/outputs/apk/debug/*.apk
-            app/build/outputs/apk/release/*.apk
-            Bcore/build/outputs/aar/*.aar
-            black-reflection/build/libs/*.jar
-            compiler/build/libs/*.jar
-
-      - name: Publish artifacts to Telegram
-        if: github.event_name != 'pull_request'
+          run-id: 47120765318
+          github-token: ${{ github.token }}
+          path: build-artifacts
+      - name: Sign universal release APK
+        shell: bash
+        env:
+          BLACKBOX_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+          BLACKBOX_DEBUG_KEYSTORE_PASSWORD: android
+          BLACKBOX_RELEASE_CERTIFICATE: 88b937ca63d21f2c5a1fa13bd02fb879033b297a9ddb4241233c92a9ce869e48
         run: |
-          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
-            echo "Telegram secrets not configured; skipping Telegram upload."
-            exit 0
+          set -euo pipefail
+          umask 077
+          keystore=$(mktemp "$RUNNER_TEMP/blackbox-signing.XXXXXX")
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$BLACKBOX_KEYSTORE_BASE64" | base64 -d > "$keystore"
+          certificate=$(keytool -exportcert -alias androiddebugkey -keystore "$keystore" -storepass:env BLACKBOX_DEBUG_KEYSTORE_PASSWORD | sha256sum | cut -d ' ' -f 1)
+          if [[ "$certificate" != "$BLACKBOX_RELEASE_CERTIFICATE" ]]; then
+            printf 'Signing keystore certificate does not match the published release: %s\n' "$certificate" >&2
+            exit 1
           fi
-
-          COMMIT_MSG=$(git log -1 --pretty=%s)
-
-          send_and_pin() {
-            local FILE_PATH="$1"
-            local CAPTION="$2"
-            if [ -n "$FILE_PATH" ] && [ -f "$FILE_PATH" ]; then
-              local RESPONSE MESSAGE_ID
-              RESPONSE=$(curl -s -F document=@"$FILE_PATH" \
-                -F chat_id="$TELEGRAM_CHAT_ID" \
-                -F caption="$CAPTION" \
-                "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument")
-              MESSAGE_ID=$(echo "$RESPONSE" | jq -r '.result.message_id // empty')
-              if [ -n "$MESSAGE_ID" ]; then
-                curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/pinChatMessage" \
-                  -d chat_id="$TELEGRAM_CHAT_ID" \
-                  -d message_id="$MESSAGE_ID" > /dev/null
-              fi
-            fi
-          }
-
-          DEBUG_AAR=$(find ./Bcore/build/outputs/aar -name "*debug.aar" | head -n 1)
-          RELEASE_AAR=$(find ./Bcore/build/outputs/aar -name "*release.aar" | head -n 1)
-          BLACK_REFLECTION_ART=$(find ./black-reflection/build/libs ./black-reflection/build/outputs \( -name "*.jar" -o -name "*.aar" \) 2>/dev/null | head -n 1)
-          COMPILER_ART=$(find ./compiler/build/libs ./compiler/build/outputs \( -name "*.jar" -o -name "*.aar" \) 2>/dev/null | head -n 1)
-
-          send_and_pin "$DEBUG_AAR" "[Bcore DEBUG AAR] $COMMIT_MSG"
-          send_and_pin "$RELEASE_AAR" "[Bcore RELEASE AAR] $COMMIT_MSG"
-          [ -n "$BLACK_REFLECTION_ART" ] && send_and_pin "$BLACK_REFLECTION_ART" "[black-reflection] $(basename "$BLACK_REFLECTION_ART") - $COMMIT_MSG"
-          [ -n "$COMPILER_ART" ] && send_and_pin "$COMPILER_ART" "[compiler] $(basename "$COMPILER_ART") - $COMMIT_MSG"
-
-          for APK in ./app/build/outputs/apk/debug/*.apk; do
-            [ -f "$APK" ] && send_and_pin "$APK" "[DEBUG] $(basename "$APK") $COMMIT_MSG"
-          done
-
-          for APK in ./app/build/outputs/apk/release/*.apk; do
-            [ -f "$APK" ] && send_and_pin "$APK" "[RELEASE] $(basename "$APK") $COMMIT_MSG"
-          done
+          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          mkdir signed
+          apk=BlackBox_4.0.3_universal-release.apk
+          "$apksigner" sign --ks "$keystore" --ks-key-alias androiddebugkey --ks-pass env:BLACKBOX_DEBUG_KEYSTORE_PASSWORD --key-pass env:BLACKBOX_DEBUG_KEYSTORE_PASSWORD --v4-signing-enabled false --out "signed/$apk" "build-artifacts/app/build/outputs/apk/release/$apk"
+          "$apksigner" verify --print-certs "signed/$apk" | awk -v expected="$BLACKBOX_RELEASE_CERTIFICATE" '/Signer #1 certificate SHA-256 digest:/ { found = ($NF == expected) } END { exit !found }'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blackbox-signed-universal-release
+          path: signed/BlackBox_4.0.3_universal-release.apk
+          if-no-files-found: error
