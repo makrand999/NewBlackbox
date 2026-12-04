@@ -10,6 +10,7 @@ import androidx.annotation.RequiresApi;
 
 import java.lang.reflect.Method;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 
 import black.android.app.BRNotificationManager;
 import black.android.content.pm.BRParceledListSlice;
@@ -25,6 +26,7 @@ import top.niunaijun.blackbox.utils.compat.ParceledListSliceCompat;
 
 public class INotificationManagerProxy extends BinderInvocationStub {
     public static final String TAG = "INotificationManagerProxy";
+    private static final ConcurrentHashMap<String, String> NOTIFICATION_DELEGATES = new ConcurrentHashMap<>();
 
     public INotificationManagerProxy() {
         super(BRNotificationManager.get().getService().asBinder());
@@ -175,6 +177,45 @@ public class INotificationManagerProxy extends BinderInvocationStub {
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             List<NotificationChannelGroup> notificationChannelGroups = BNotificationManager.get().getNotificationChannelGroups(BActivityThread.getAppPackageName());
             return ParceledListSliceCompat.create(notificationChannelGroups);
+        }
+    }
+
+    @ProxyMethod("setNotificationDelegate")
+    public static class SetNotificationDelegate extends MethodHook {
+
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            String guestPkg = BActivityThread.getAppPackageName();
+            String delegate = (args != null && args.length >= 2 && args[1] instanceof String) ? (String) args[1] : null;
+            if (guestPkg != null) {
+                if (delegate != null) {
+                    NOTIFICATION_DELEGATES.put(guestPkg, delegate);
+                } else {
+                    NOTIFICATION_DELEGATES.remove(guestPkg);
+                }
+            }
+            try {
+                return method.invoke(who, args);
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+    }
+
+    @ProxyMethod("getNotificationDelegate")
+    public static class GetNotificationDelegate extends MethodHook {
+
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            try {
+                Object res = method.invoke(who, args);
+                if (res instanceof String) {
+                    return res;
+                }
+            } catch (Throwable ignored) {
+            }
+            String guestPkg = BActivityThread.getAppPackageName();
+            return guestPkg != null ? NOTIFICATION_DELEGATES.get(guestPkg) : null;
         }
     }
 }

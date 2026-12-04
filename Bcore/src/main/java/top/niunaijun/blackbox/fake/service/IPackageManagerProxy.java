@@ -158,6 +158,11 @@ public class IPackageManagerProxy extends BinderInvocationStub {
                         }
                     }
                 }
+                if (top.niunaijun.blackbox.core.IOCore.get().isRedirectEnabled()
+                        && BActivityThread.isThreadInit()
+                        && packageInfo.applicationInfo != null) {
+                    top.niunaijun.blackbox.core.IOCore.spoofApplicationInfo(packageInfo.applicationInfo);
+                }
                 return packageInfo;
             }
             if (AppSystemEnv.isOpenPackage(packageName)) {
@@ -254,6 +259,13 @@ public class IPackageManagerProxy extends BinderInvocationStub {
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             int flags = MethodParameterUtils.toInt(args[0]);
             List<ApplicationInfo> installedApplications = BlackBoxCore.getBPackageManager().getInstalledApplications(flags, BlackBoxCore.getUserId());
+            if (installedApplications != null
+                    && top.niunaijun.blackbox.core.IOCore.get().isRedirectEnabled()
+                    && BActivityThread.isThreadInit()) {
+                for (ApplicationInfo ai : installedApplications) {
+                    top.niunaijun.blackbox.core.IOCore.spoofApplicationInfo(ai);
+                }
+            }
             return ParceledListSliceCompat.create(installedApplications);
         }
     }
@@ -265,6 +277,15 @@ public class IPackageManagerProxy extends BinderInvocationStub {
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             int flags = MethodParameterUtils.toInt(args[0]);
             List<PackageInfo> installedPackages = BlackBoxCore.getBPackageManager().getInstalledPackages(flags, BlackBoxCore.getUserId());
+            if (installedPackages != null
+                    && top.niunaijun.blackbox.core.IOCore.get().isRedirectEnabled()
+                    && BActivityThread.isThreadInit()) {
+                for (PackageInfo pi : installedPackages) {
+                    if (pi != null && pi.applicationInfo != null) {
+                        top.niunaijun.blackbox.core.IOCore.spoofApplicationInfo(pi.applicationInfo);
+                    }
+                }
+            }
             return ParceledListSliceCompat.create(installedPackages);
         }
     }
@@ -281,6 +302,10 @@ public class IPackageManagerProxy extends BinderInvocationStub {
 
             ApplicationInfo applicationInfo = BlackBoxCore.getBPackageManager().getApplicationInfo(packageName, flags, BlackBoxCore.getUserId());
             if (applicationInfo != null) {
+                if (top.niunaijun.blackbox.core.IOCore.get().isRedirectEnabled()
+                        && BActivityThread.isThreadInit()) {
+                    top.niunaijun.blackbox.core.IOCore.spoofApplicationInfo(applicationInfo);
+                }
                 return applicationInfo;
             }
             if (AppSystemEnv.isOpenPackage(packageName)) {

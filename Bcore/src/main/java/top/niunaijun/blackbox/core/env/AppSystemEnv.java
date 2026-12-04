@@ -81,6 +81,10 @@ public class AppSystemEnv {
             return false;
         }
         try {
+            if (BlackBoxCore.get().isServerProcess()) {
+                return top.niunaijun.blackbox.core.system.pm.BPackageManagerService.get()
+                        .isInstalled(packageName, userId);
+            }
             return BlackBoxCore.getBPackageManager().isInstalled(packageName, userId);
         } catch (Throwable ignored) {
             return false;

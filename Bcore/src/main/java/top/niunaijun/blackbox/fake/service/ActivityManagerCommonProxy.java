@@ -45,8 +45,30 @@ public class ActivityManagerCommonProxy {
             Intent intent = getIntent(args);
             Slog.d(TAG, "Hook in : " + intent);
             assert intent != null;
-            
-            
+
+            if (top.niunaijun.blackbox.gms.GmsBridge.isEmbeddedGoogleActivityIntent(intent)) {
+                return method.invoke(who, args);
+            }
+
+            int userId = BActivityThread.getUserId();
+            if (top.niunaijun.blackbox.gms.GmsBridge.isEmbeddedGmsEnabled(userId)
+                    && top.niunaijun.blackbox.gms.GmsBridge.isGoogleSignInIntent(intent)) {
+                Intent bridgeIntent = top.niunaijun.blackbox.gms.GmsBridge.createSignInBridgeIntent(
+                        BlackBoxCore.getContext(),
+                        intent,
+                        BActivityThread.getAppPackageName(),
+                        userId);
+                int intentIdx = StartActivityCompat.getIntentIndex();
+                if (intentIdx >= 0 && intentIdx < args.length) {
+                    args[intentIdx] = bridgeIntent;
+                }
+                int resolvedTypeIdx = StartActivityCompat.getResolvedTypeIndex();
+                if (resolvedTypeIdx >= 0 && resolvedTypeIdx < args.length) {
+                    args[resolvedTypeIdx] = null;
+                }
+                return method.invoke(who, args);
+            }
+
             if (AppSystemEnv.targetsHostGooglePackage(intent)
                     || intent.getParcelableExtra("_B_|_target_") != null) {
                 requireExternalLaunchAllowed();

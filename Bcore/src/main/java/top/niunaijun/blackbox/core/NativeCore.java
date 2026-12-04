@@ -32,7 +32,31 @@ public class NativeCore {
 
     public static native void enableIO();
 
-    public static native void addIORule(String targetPath, String relocatePath);
+    public static void addIORule(String targetPath, String relocatePath) {
+        addIOAccessRule(targetPath, relocatePath, relocatePath);
+    }
+
+    static native void addIOAccessRule(String targetPath, String relocatePath, String accessPath);
+
+    public static native void addBlackIORule(String path);
+
+    public static native void configureProcSpoof(
+            String hostPkg,
+            String guestPkg,
+            String procDir,
+            String realDataDir,
+            String virtualDataDir);
+
+    public static native void configureStealthConfig(
+            String virtualRoot,
+            String externalRoot,
+            boolean hideRoot);
+
+    public static native String redirectProcPath(String path);
+
+    public static native String filterReadlinkTarget(String linkPath, String targetPath);
+
+    public static native boolean isPathBlockedForGuest(String path);
 
     public static native void hideXposed();
 
@@ -43,6 +67,8 @@ public class NativeCore {
     public static native void updateBinderUidConfig(int hostUid, int virtualUid, boolean useKernelUid);
 
     private static native int nativeGetKernelCallingUid();
+
+    public static native void refreshPltHooks();
 
 
     // Bridge authorization compares Android app UIDs even inside a virtual guest.

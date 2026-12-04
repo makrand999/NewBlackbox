@@ -22,6 +22,10 @@
 
 -keep class black.** {*; }
 -keep class top.niunaijun.blackbox.** {*; }
+-keepattributes JavascriptInterface
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
 -keep class top.niunaijun.blackbox.core.NativeCore {*; }
 -keep class top.niunaijun.blackbox.fake.service.** {*; }
 -keep class top.niunaijun.blackbox.proxy.** {*; }

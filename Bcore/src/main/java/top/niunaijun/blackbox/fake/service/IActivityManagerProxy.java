@@ -131,7 +131,8 @@ public class IActivityManagerProxy extends ClassInvocationStub {
             Object content = null;
 
             if (auth instanceof String) {
-                if (ProxyManifest.isProxy((String) auth)) {
+                if (ProxyManifest.isProxy((String) auth)
+                        || top.niunaijun.blackbox.gms.embedded.EmbeddedGoogleAuth.getAuthority(BlackBoxCore.getContext()).equals(auth)) {
                     return method.invoke(who, args);
                 }
 
@@ -354,12 +355,19 @@ public class IActivityManagerProxy extends ClassInvocationStub {
 
     public static Object BindServiceCommon(Object who, Method method, Object[] args,int callingPackageIndex) throws Throwable {
         Intent intent = (Intent) args[2];
-        if (AppSystemEnv.targetsHostGooglePackage(intent)) {
+        int gmsUserId = BActivityThread.getUserId();
+        if (AppSystemEnv.targetsHostGooglePackage(intent)
+                || (top.niunaijun.blackbox.gms.GmsBridge.isEmbeddedGmsEnabled(gmsUserId)
+                    && top.niunaijun.blackbox.gms.GmsBridge.isGmsService(
+                            intent != null ? intent.getComponent() : null,
+                            intent != null ? intent.getComponent() : null,
+                            intent))) {
             if (callingPackageIndex >= 0 && callingPackageIndex < args.length && args[callingPackageIndex] instanceof String) {
                 args[callingPackageIndex] = BlackBoxCore.getHostPkg();
             }
             if (args.length > 4 && args[4] instanceof IServiceConnection
-                    && top.niunaijun.blackbox.bridge.hooks.DynamicHookRuntime.hasBoundBinderInterceptors()) {
+                    && (top.niunaijun.blackbox.bridge.hooks.DynamicHookRuntime.hasBoundBinderInterceptors()
+                        || top.niunaijun.blackbox.gms.GmsBridge.isEmbeddedGmsEnabled(gmsUserId))) {
                 IServiceConnection connection = (IServiceConnection) args[4];
                 args[4] = ServiceConnectionDelegate.createHostProxy(connection, intent);
             }
@@ -548,6 +556,16 @@ public class IActivityManagerProxy extends ClassInvocationStub {
                 Intent intent = intents[i];
                 switch (type) {
                     case ActivityManagerCompat.INTENT_SENDER_ACTIVITY:
+                        int userId = BActivityThread.getUserId();
+                        if (top.niunaijun.blackbox.gms.GmsBridge.isEmbeddedGmsEnabled(userId)
+                                && top.niunaijun.blackbox.gms.GmsBridge.isGoogleSignInIntent(intent)) {
+                            intents[i] = top.niunaijun.blackbox.gms.GmsBridge.createSignInBridgeIntent(
+                                    BlackBoxCore.getContext(),
+                                    intent,
+                                    BActivityThread.getAppPackageName(),
+                                    userId);
+                            break;
+                        }
                         Intent shadow = new Intent();
                         shadow.setComponent(new ComponentName(BlackBoxCore.getHostPkg(), ProxyManifest.getProxyPendingActivity(BActivityThread.getAppPid())));
                         ProxyPendingRecord.saveStub(shadow, intent, BActivityThread.getUserId());

@@ -39,6 +39,18 @@ public interface LoadedApk {
     File mDeviceProtectedDataDirFile();
 
     @BField
+    String mAppDir();
+
+    @BField
+    String mResDir();
+
+    @BField
+    String[] mSplitAppDirs();
+
+    @BField
+    String[] mSplitResDirs();
+
+    @BField
     String mLibDir();
 
     @BField

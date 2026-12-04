@@ -37,12 +37,7 @@ public class BStorageManagerService extends IBStorageManagerService.Stub impleme
             StorageVolume[] storageVolumes = BRStorageManager.get().getVolumeList(BUserHandle.getUserId(Process.myUid()), 0);
             if (storageVolumes == null)
                 return null;
-            for (StorageVolume storageVolume : storageVolumes) {
-                BRStorageVolume.get(storageVolume)._set_mPath(BEnvironment.getExternalUserDir(userId));
-                if (BuildCompat.isPie()) {
-                    BRStorageVolume.get(storageVolume)._set_mInternalPath(BEnvironment.getExternalUserDir(userId));
-                }
-            }
+            top.niunaijun.blackbox.utils.FileUtils.mkdirs(BEnvironment.getExternalUserDir(userId));
             return storageVolumes;
         } catch (Exception e) {
             e.printStackTrace();

@@ -1868,9 +1868,22 @@ public final class BridgeBrokerService extends Service {
             }
             pkgs.put(pkg, entry);
         }
+        boolean embeddedGms = top.niunaijun.blackbox.gms.GmsBridge.isEmbeddedGmsEnabled(targetUser);
+        android.accounts.Account[] googleAccounts = top.niunaijun.blackbox.gms.GmsBridge.getRealGoogleAccounts(this);
+        org.json.JSONArray accountNames = new org.json.JSONArray();
+        if (googleAccounts != null) {
+            for (android.accounts.Account acc : googleAccounts) {
+                if (acc != null && acc.name != null) {
+                    accountNames.put(acc.name);
+                }
+            }
+        }
         return GuestBridgeUi.value(new JSONObject()
                 .put("user_id", targetUser)
                 .put("virtual_gms_active", anyInstalled)
+                .put("embedded_gms_active", embeddedGms)
+                .put("embedded_google_accounts_count", accountNames.length())
+                .put("embedded_google_accounts", accountNames)
                 .put("packages", pkgs));
     }
 

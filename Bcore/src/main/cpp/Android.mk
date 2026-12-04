@@ -35,6 +35,10 @@ IO.cpp \
 Utils/elf_util.cpp \
 Hook/DexFileHook.cpp \
 Hook/FileSystemHook.cpp \
+Hook/LinkerHook.cpp \
+Hook/PltHook.cpp \
+Hook/SeccompHook.cpp \
+Hook/StackTraceHook.cpp \
 Utils/HexDump.cpp \
 Utils/AntiDetection.cpp \
 Hook/VMClassLoaderHook.cpp \

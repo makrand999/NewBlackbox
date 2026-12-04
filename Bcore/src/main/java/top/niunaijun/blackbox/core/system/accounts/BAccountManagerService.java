@@ -210,6 +210,38 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
                 }
             }
         }
+        if (top.niunaijun.blackbox.gms.GmsBridge.isEmbeddedGmsEnabled(userId)) {
+            boolean hasGoogle = false;
+            for (AuthenticatorDescription desc : authenticatorDescriptions) {
+                if ("com.google".equals(desc.type)) {
+                    hasGoogle = true;
+                    break;
+                }
+            }
+            if (!hasGoogle) {
+                AuthenticatorDescription googleDesc = null;
+                try {
+                    for (AuthenticatorDescription desc : AccountManager.get(mContext).getAuthenticatorTypes()) {
+                        if ("com.google".equals(desc.type)) {
+                            googleDesc = desc;
+                            break;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (googleDesc == null) {
+                    googleDesc = new AuthenticatorDescription(
+                            "com.google",
+                            BlackBoxCore.getHostPkg(),
+                            0,
+                            0,
+                            0,
+                            0,
+                            true);
+                }
+                authenticatorDescriptions.add(googleDesc);
+            }
+        }
         return authenticatorDescriptions.toArray(new AuthenticatorDescription[]{});
     }
 
@@ -226,6 +258,7 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
                 }
             }
         }
+        appendEmbeddedGoogleAccounts(userId, null, accounts);
         return accounts.toArray(new Account[]{});
     }
 
@@ -244,6 +277,7 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
                 }
             }
         }
+        appendEmbeddedGoogleAccounts(userId, type, accounts);
         return accounts.toArray(new Account[]{});
     }
 
@@ -258,6 +292,7 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
                 }
             }
         }
+        appendEmbeddedGoogleAccounts(userId, accountType, accounts);
         return accounts.toArray(new Account[]{});
     }
 
@@ -269,10 +304,19 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
         String opPackageName = getCallingPackageName();
 
         BUserAccounts userAccounts = getUserAccounts(userId);
-        if (ArrayUtils.isEmpty(features)) {
+        boolean embeddedGoogle = "com.google".equals(accountType)
+                && top.niunaijun.blackbox.gms.GmsBridge.isEmbeddedGmsEnabled(userId)
+                && mAuthenticatorCache.authenticators.get("com.google") == null;
+        if (ArrayUtils.isEmpty(features) || embeddedGoogle) {
             Account[] accountsWithManagedNotVisible = getAccountsFromCache(
                     userAccounts, accountType, opPackageName,
                     true );
+            if (embeddedGoogle && accountsWithManagedNotVisible.length == 0) {
+                if (top.niunaijun.blackbox.gms.GmsBridge.handleAccountSession(
+                        response, accountType, opPackageName, userId, null, null, null)) {
+                    return;
+                }
+            }
             handleGetAccountsResult(
                     response, accountsWithManagedNotVisible, opPackageName, userId);
             return;
@@ -316,7 +360,10 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
         String opPackageName = getCallingPackageName();
         
         BUserAccounts userAccounts = getUserAccounts(userId);
-        if (features == null || features.length == 0) {
+        boolean embeddedGoogle = "com.google".equals(type)
+                && top.niunaijun.blackbox.gms.GmsBridge.isEmbeddedGmsEnabled(userId)
+                && mAuthenticatorCache.authenticators.get("com.google") == null;
+        if (features == null || features.length == 0 || embeddedGoogle) {
             Account[] accounts = getAccountsFromCache(userAccounts, type,
                     opPackageName, false);
             Bundle result = new Bundle();
@@ -532,6 +579,20 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
         }
         final BUserAccounts accounts = getUserAccounts(userId);
         AuthenticatorInfo authenticatorInfo = mAuthenticatorCache.authenticators.get(account.type);
+        if (authenticatorInfo == null
+                && "com.google".equals(account.type)
+                && top.niunaijun.blackbox.gms.GmsBridge.isEmbeddedGmsEnabled(userId)) {
+            String effectiveCaller = (loginOptions != null)
+                    ? loginOptions.getString(AccountManager.KEY_ANDROID_PACKAGE_NAME)
+                    : null;
+            if (effectiveCaller == null) {
+                effectiveCaller = getCallingPackageName();
+            }
+            if (top.niunaijun.blackbox.gms.GmsBridge.handleAccountSession(
+                    response, account.type, effectiveCaller, userId, account, authTokenType, loginOptions)) {
+                return;
+            }
+        }
 
         final boolean customTokens =
                 authenticatorInfo != null && authenticatorInfo.desc.customTokens;
@@ -663,7 +724,14 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
 
         final Bundle options = (optionsIn == null) ? new Bundle() : optionsIn;
 
-
+        if ("com.google".equals(accountType)
+                && top.niunaijun.blackbox.gms.GmsBridge.isEmbeddedGmsEnabled(userId)
+                && mAuthenticatorCache.authenticators.get("com.google") == null) {
+            if (top.niunaijun.blackbox.gms.GmsBridge.handleAccountSession(
+                    response, accountType, getCallingPackageName(), userId, null, authTokenType, options)) {
+                return;
+            }
+        }
 
         BUserAccounts accounts = getUserAccounts(userId);
         new Session(accounts, response, accountType, expectActivityLaunch,
@@ -1012,16 +1080,47 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
         }
     }
 
+    private void appendEmbeddedGoogleAccounts(int userId, String accountType, List<Account> accounts) {
+        if ((accountType != null && !"com.google".equals(accountType))
+                || !top.niunaijun.blackbox.gms.GmsBridge.isEmbeddedGmsEnabled(userId)) {
+            return;
+        }
+        Account[] googleAccounts = top.niunaijun.blackbox.gms.GmsBridge.getRealGoogleAccounts(mContext);
+        if (googleAccounts == null || googleAccounts.length == 0) {
+            return;
+        }
+        for (Account googleAccount : googleAccounts) {
+            if (googleAccount != null && !accounts.contains(googleAccount)) {
+                accounts.add(googleAccount);
+            }
+        }
+    }
+
+    private Account[] mergeEmbeddedGoogleAccounts(int userId, String accountType, Account[] base) {
+        if ((accountType != null && !"com.google".equals(accountType))
+                || !top.niunaijun.blackbox.gms.GmsBridge.isEmbeddedGmsEnabled(userId)) {
+            return base;
+        }
+        List<Account> merged = new ArrayList<>();
+        if (base != null) {
+            java.util.Collections.addAll(merged, base);
+        }
+        appendEmbeddedGoogleAccounts(userId, accountType, merged);
+        return merged.toArray(new Account[0]);
+    }
+
     protected Account[] getAccountsFromCache(BUserAccounts userAccounts, String accountType, String callingPackage, boolean includeManagedNotVisible) {
+        int userId = userAccounts != null ? userAccounts.userId : 0;
         if (accountType != null) {
             Account[] accounts;
             synchronized (userAccounts.lock) {
                 accounts = userAccounts.getAccountsByType(accountType);
             }
             if (accounts == null) {
-                return EMPTY_ACCOUNT_ARRAY;
+                return mergeEmbeddedGoogleAccounts(userId, accountType, EMPTY_ACCOUNT_ARRAY);
             } else {
-                return filterAccounts(userAccounts, Arrays.copyOf(accounts, accounts.length), callingPackage, includeManagedNotVisible);
+                return mergeEmbeddedGoogleAccounts(userId, accountType,
+                        filterAccounts(userAccounts, Arrays.copyOf(accounts, accounts.length), callingPackage, includeManagedNotVisible));
             }
         } else {
             int totalLength = 0;
@@ -1032,7 +1131,7 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
                 }
 
                 if (totalLength == 0) {
-                    return EMPTY_ACCOUNT_ARRAY;
+                    return mergeEmbeddedGoogleAccounts(userId, null, EMPTY_ACCOUNT_ARRAY);
                 }
                 accountsArray = new Account[totalLength];
                 totalLength = 0;
@@ -1043,8 +1142,9 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
                     totalLength += accountsOfType.length;
                 }
             }
-            return filterAccounts(userAccounts, accountsArray, callingPackage,
-                    includeManagedNotVisible);
+            return mergeEmbeddedGoogleAccounts(userId, null,
+                    filterAccounts(userAccounts, accountsArray, callingPackage,
+                            includeManagedNotVisible));
         }
     }
 
@@ -1492,6 +1592,9 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
                     | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                     | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
                     | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION));
+            if (top.niunaijun.blackbox.gms.GmsBridge.isEmbeddedGoogleActivityIntent(intent)) {
+                return true;
+            }
             long bid = Binder.clearCallingIdentity();
             try {
                 ResolveInfo resolveInfo = mPms.resolveActivity(intent, 0, null, mAccounts.userId);

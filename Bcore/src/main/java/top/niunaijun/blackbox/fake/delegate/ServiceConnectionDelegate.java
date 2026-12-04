@@ -84,9 +84,26 @@ public class ServiceConnectionDelegate extends IServiceConnection.Stub {
 
     public void connected(ComponentName name, IBinder service, boolean dead) throws RemoteException {
         ComponentName resolved = mComponentName != null ? mComponentName : name;
-        IBinder effectiveService = service != null
-                ? DynamicHookRuntime.interceptBoundBinder(mIntent, resolved, service)
-                : null;
+        IBinder effectiveService = service;
+        if (effectiveService != null) {
+            int userId = top.niunaijun.blackbox.app.BActivityThread.getUserId();
+            ComponentName targetComp = mIntent != null ? mIntent.getComponent() : null;
+            if (top.niunaijun.blackbox.gms.GmsBridge.isEmbeddedGmsEnabled(userId)
+                    && top.niunaijun.blackbox.gms.GmsBridge.isGmsService(resolved, targetComp, mIntent)) {
+                String descriptor = null;
+                try {
+                    descriptor = effectiveService.getInterfaceDescriptor();
+                } catch (RemoteException ignored) {
+                }
+                if (top.niunaijun.blackbox.gms.GmsServiceBrokerProxy.DESCRIPTOR.equals(descriptor)) {
+                    effectiveService = top.niunaijun.blackbox.gms.GmsServiceBrokerProxy.wrap(
+                            effectiveService,
+                            top.niunaijun.blackbox.app.BActivityThread.getAppPackageName(),
+                            userId);
+                }
+            }
+            effectiveService = DynamicHookRuntime.interceptBoundBinder(mIntent, resolved, effectiveService);
+        }
         if (BuildCompat.isOreo()) {
             BRIServiceConnectionO.get(mConn).connected(resolved, effectiveService, dead);
         } else {

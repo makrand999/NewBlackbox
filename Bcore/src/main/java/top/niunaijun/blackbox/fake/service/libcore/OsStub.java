@@ -1,6 +1,8 @@
 package top.niunaijun.blackbox.fake.service.libcore;
 
 import android.os.Process;
+import android.system.ErrnoException;
+import android.system.OsConstants;
 
 import java.lang.reflect.Method;
 
@@ -8,6 +10,7 @@ import black.libcore.io.BRLibcore;
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.app.BActivityThread;
 import top.niunaijun.blackbox.core.IOCore;
+import top.niunaijun.blackbox.core.NativeCore;
 import top.niunaijun.blackbox.fake.hook.ClassInvocationStub;
 import top.niunaijun.blackbox.fake.hook.MethodHook;
 import top.niunaijun.blackbox.fake.hook.ProxyMethod;
@@ -44,15 +47,16 @@ public class OsStub extends ClassInvocationStub {
     @Override
     public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
         if (args != null) {
+            boolean ioReady = IOCore.get().isRedirectEnabled();
             for (int i = 0; i < args.length; i++) {
                 if (args[i] == null)
                     continue;
                 if (args[i] instanceof String && ((String) args[i]).startsWith("/")) {
                     String orig = (String) args[i];
+                    if (ioReady && NativeCore.isPathBlockedForGuest(orig)) {
+                        throw new ErrnoException(method.getName(), OsConstants.ENOENT);
+                    }
                     args[i] = IOCore.get().redirectPath(orig);
-
-
-
                 }
             }
         }
@@ -82,6 +86,30 @@ public class OsStub extends ClassInvocationStub {
             }
             Reflector.with(invoke).field("st_uid").set(getFakeUid(-1));
             return invoke;
+        }
+    }
+
+    @ProxyMethod("readlink")
+    public static class readlink extends MethodHook {
+
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            String linkPath = (args != null && args.length > 0 && args[0] instanceof String)
+                    ? (String) args[0] : null;
+            Object result;
+            try {
+                result = method.invoke(who, args);
+            } catch (Throwable e) {
+                throw e.getCause() != null ? e.getCause() : e;
+            }
+            if (result instanceof String) {
+                String filtered = NativeCore.filterReadlinkTarget(linkPath, (String) result);
+                if (filtered == null) {
+                    throw new ErrnoException("readlink", OsConstants.ENOENT);
+                }
+                return filtered;
+            }
+            return result;
         }
     }
 

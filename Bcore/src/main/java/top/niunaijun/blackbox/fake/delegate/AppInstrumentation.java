@@ -7,6 +7,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.PersistableBundle;
 import android.util.Log;
 import android.view.Display;
@@ -19,6 +21,8 @@ import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.entity.AppConfig;
 import top.niunaijun.blackbox.bridge.GuestBridgeUi;
 import top.niunaijun.blackbox.app.BActivityThread;
+import top.niunaijun.blackbox.core.IOCore;
+import top.niunaijun.blackbox.core.NativeCore;
 import top.niunaijun.blackbox.fake.hook.HookManager;
 import top.niunaijun.blackbox.fake.hook.IInjectHook;
 import top.niunaijun.blackbox.fake.service.HCallbackProxy;
@@ -132,32 +136,69 @@ public final class AppInstrumentation extends BaseInstrumentationDelegate implem
     public Application newApplication(ClassLoader cl, String className, Context context) throws InstantiationException, IllegalAccessException, ClassNotFoundException {
         ContextCompat.fix(context);
 
-        return super.newApplication(cl, className, context);
+        Application app = super.newApplication(cl, className, context);
+        refreshNativeHooksIfReady();
+        return app;
+    }
+
+    private static void refreshNativeHooksIfReady() {
+        if (IOCore.get().isRedirectEnabled()) {
+            NativeCore.refreshPltHooks();
+        }
+    }
+
+    private static void scheduleDelayedNativeHookRefresh() {
+        new Handler(Looper.getMainLooper()).postDelayed(AppInstrumentation::refreshNativeHooksIfReady, 1500);
     }
 
     @Override
     public void callActivityOnCreate(Activity activity, Bundle icicle, PersistableBundle persistentState) {
+        refreshNativeHooksIfReady();
         checkActivity(activity);
         super.callActivityOnCreate(activity, icicle, persistentState);
+        // Catch guest libraries loaded during Activity.onCreate or background startup under Houdini.
+        refreshNativeHooksIfReady();
+        scheduleDelayedNativeHookRefresh();
     }
 
     @Override
     public void callActivityOnCreate(Activity activity, Bundle icicle) {
+        refreshNativeHooksIfReady();
         checkActivity(activity);
         super.callActivityOnCreate(activity, icicle);
+        refreshNativeHooksIfReady();
+        scheduleDelayedNativeHookRefresh();
+    }
+
+    @Override
+    public void callActivityOnStart(Activity activity) {
+        super.callActivityOnStart(activity);
+        refreshNativeHooksIfReady();
+    }
+
+    @Override
+    public void callActivityOnResume(Activity activity) {
+        super.callActivityOnResume(activity);
+        refreshNativeHooksIfReady();
     }
 
     @Override
     public void callApplicationOnCreate(Application app) {
+        refreshNativeHooksIfReady();
         checkHCallback();
         super.callApplicationOnCreate(app);
+        refreshNativeHooksIfReady();
     }
 
     public Activity newActivity(ClassLoader cl, String className, Intent intent) throws InstantiationException, IllegalAccessException, ClassNotFoundException {
         try {
-            return super.newActivity(cl, className, intent);
+            Activity activity = super.newActivity(cl, className, intent);
+            refreshNativeHooksIfReady();
+            return activity;
         } catch (ClassNotFoundException e) {
-            return mBaseInstrumentation.newActivity(cl, className, intent);
+            Activity activity = mBaseInstrumentation.newActivity(cl, className, intent);
+            refreshNativeHooksIfReady();
+            return activity;
         }
     }
 }

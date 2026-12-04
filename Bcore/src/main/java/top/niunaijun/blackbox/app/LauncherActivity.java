@@ -32,8 +32,12 @@ public class LauncherActivity extends Activity {
             splash.setClass(BlackBoxCore.getContext(), LauncherActivity.class);
             
             splash.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            String pkg = intent.getPackage();
+            if (pkg == null && intent.getComponent() != null) {
+                pkg = intent.getComponent().getPackageName();
+            }
             splash.putExtra(LauncherActivity.KEY_INTENT, intent);
-            splash.putExtra(LauncherActivity.KEY_PKG, intent.getPackage());
+            splash.putExtra(LauncherActivity.KEY_PKG, pkg);
             splash.putExtra(LauncherActivity.KEY_USER_ID, userId);
             BlackBoxCore.getContext().startActivity(splash);
             Slog.d(TAG, "LauncherActivity.launch() called for package: " + intent.getPackage());

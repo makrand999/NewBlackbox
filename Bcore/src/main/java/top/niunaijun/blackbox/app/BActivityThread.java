@@ -456,6 +456,7 @@ public class BActivityThread extends IBActivityThread.Stub {
         }
 
         VirtualRuntime.setupRuntime(processName, applicationInfo);
+        applyGuestStealthPaths(packageName, applicationInfo, loadedApk, packageContext);
 
         BRVMRuntime.get(BRVMRuntime.get().getRuntime()).setTargetSdkVersion(applicationInfo.targetSdkVersion);
         if (BuildCompat.isS()) {
@@ -992,6 +993,69 @@ public class BActivityThread extends IBActivityThread.Stub {
             e.printStackTrace();
         }
         return null;
+    }
+
+    private static void applyGuestStealthPaths(
+            String packageName,
+            ApplicationInfo applicationInfo,
+            Object loadedApk,
+            Context packageContext) {
+        if (TextUtils.isEmpty(packageName) || applicationInfo == null) {
+            return;
+        }
+        if (IOCore.shouldSpoofInternalDataDir()) {
+            IOCore.spoofApplicationInfo(applicationInfo);
+            String displayDataDir = IOCore.getDisplayDataDir(packageName);
+            String displayDeDataDir = IOCore.getDisplayDeDataDir(packageName);
+            if (loadedApk != null) {
+                if (BRLoadedApk.get(loadedApk)._check_mDataDir() != null) {
+                    BRLoadedApk.get(loadedApk)._set_mDataDir(displayDataDir);
+                }
+                if (BRLoadedApk.get(loadedApk)._check_mDataDirFile() != null) {
+                    BRLoadedApk.get(loadedApk)._set_mDataDirFile(new File(displayDataDir));
+                }
+                if (BRLoadedApk.get(loadedApk)._check_mCredentialProtectedDataDirFile() != null) {
+                    BRLoadedApk.get(loadedApk)._set_mCredentialProtectedDataDirFile(new File(displayDataDir));
+                }
+                if (BRLoadedApk.get(loadedApk)._check_mDeviceProtectedDataDirFile() != null) {
+                    BRLoadedApk.get(loadedApk)._set_mDeviceProtectedDataDirFile(new File(displayDeDataDir));
+                }
+                if (BRLoadedApk.get(loadedApk)._check_mAppDir() != null && !TextUtils.isEmpty(applicationInfo.sourceDir)) {
+                    BRLoadedApk.get(loadedApk)._set_mAppDir(applicationInfo.sourceDir);
+                }
+                if (BRLoadedApk.get(loadedApk)._check_mResDir() != null && !TextUtils.isEmpty(applicationInfo.publicSourceDir)) {
+                    BRLoadedApk.get(loadedApk)._set_mResDir(applicationInfo.publicSourceDir);
+                }
+                if (BRLoadedApk.get(loadedApk)._check_mLibDir() != null && !TextUtils.isEmpty(applicationInfo.nativeLibraryDir)) {
+                    BRLoadedApk.get(loadedApk)._set_mLibDir(applicationInfo.nativeLibraryDir);
+                }
+                if (BuildCompat.isL()) {
+                    if (BRLoadedApk.get(loadedApk)._check_mSplitAppDirs() != null && applicationInfo.splitSourceDirs != null) {
+                        BRLoadedApk.get(loadedApk)._set_mSplitAppDirs(applicationInfo.splitSourceDirs);
+                    }
+                    if (BRLoadedApk.get(loadedApk)._check_mSplitResDirs() != null && applicationInfo.splitPublicSourceDirs != null) {
+                        BRLoadedApk.get(loadedApk)._set_mSplitResDirs(applicationInfo.splitPublicSourceDirs);
+                    }
+                }
+            }
+        }
+        if (packageContext != null) {
+            try {
+                if (black.android.app.BRContextImplICS.get(packageContext)._check_mExternalFilesDir() != null) {
+                    black.android.app.BRContextImplICS.get(packageContext)._set_mExternalFilesDir(null);
+                }
+                if (black.android.app.BRContextImplICS.get(packageContext)._check_mExternalCacheDir() != null) {
+                    black.android.app.BRContextImplICS.get(packageContext)._set_mExternalCacheDir(null);
+                }
+                if (black.android.app.BRContextImplKitkat.get(packageContext)._check_mExternalFilesDirs() != null) {
+                    black.android.app.BRContextImplKitkat.get(packageContext)._set_mExternalFilesDirs(null);
+                }
+                if (black.android.app.BRContextImplKitkat.get(packageContext)._check_mExternalCacheDirs() != null) {
+                    black.android.app.BRContextImplKitkat.get(packageContext)._set_mExternalCacheDirs(null);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     

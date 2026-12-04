@@ -6,11 +6,12 @@ import java.util.Locale;
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.app.BActivityThread;
 import top.niunaijun.blackbox.utils.FileUtils;
+import top.niunaijun.blackbox.utils.Slog;
 
 
 public class BEnvironment {
     private static final File sVirtualRoot = new File(BlackBoxCore.getContext().getCacheDir().getParent(), "blackbox");
-    private static final File sExternalVirtualRoot = BlackBoxCore.getContext().getExternalFilesDir("blackbox");
+    private static final File sExternalVirtualRoot = initExternalVirtualRoot();
 
     public static File JUNIT_JAR = new File(getCacheDir(), "junit.apk");
     public static File EMPTY_JAR = new File(getCacheDir(), "empty.apk");
@@ -29,6 +30,23 @@ public class BEnvironment {
 
     public static File getExternalVirtualRoot() {
         return sExternalVirtualRoot;
+    }
+
+    private static File initExternalVirtualRoot() {
+        File appFiles = BlackBoxCore.getContext().getExternalFilesDir(null);
+        if (appFiles == null) {
+            return null;
+        }
+
+        // Avoid repeating the emulated volume path under the host's app-specific directory.
+        File root = new File(appFiles, "virtual");
+        File legacyRoot = new File(appFiles, "blackbox/storage/emulated");
+        if (legacyRoot.isDirectory() && (root.exists() || !legacyRoot.renameTo(root))
+                && legacyRoot.isDirectory()) {
+            Slog.w("BEnvironment", "Could not move the virtual external storage; using the existing directory");
+            return legacyRoot;
+        }
+        return root;
     }
 
     public static File getSystemDir() {
@@ -72,7 +90,7 @@ public class BEnvironment {
     }
 
     public static File getExternalUserDir(int userId) {
-        return new File(sExternalVirtualRoot, String.format(Locale.CHINA, "storage/emulated/%d/", userId));
+        return new File(sExternalVirtualRoot, Integer.toString(userId));
     }
 
     public static File getUserDir(int userId) {

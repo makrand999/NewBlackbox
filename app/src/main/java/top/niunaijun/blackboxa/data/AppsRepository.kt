@@ -88,12 +88,17 @@ class AppsRepository {
 
                 for (installedApplication in installedApplications) {
                     try {
-                        val file = File(installedApplication.sourceDir)
+                        val apkFiles = mutableListOf(File(installedApplication.sourceDir))
+                        installedApplication.splitSourceDirs?.forEach { split ->
+                            if (!split.isNullOrEmpty()) {
+                                apkFiles.add(File(split))
+                            }
+                        }
 
                         if ((installedApplication.flags and ApplicationInfo.FLAG_SYSTEM) != 0)
                                 continue
 
-                        if (!AbiUtils.isSupport(file)) continue
+                        if (!AbiUtils.isSupport(apkFiles)) continue
 
                         
                         if (BlackBoxCore.get().isBlackBoxApp(installedApplication.packageName)) {
@@ -140,6 +145,9 @@ class AppsRepository {
         try {
             loadingLiveData.postValue(true)
             synchronized(mInstalledList) {
+                if (mInstalledList.isEmpty()) {
+                    previewInstallList()
+                }
                 val blackBoxCore = BlackBoxCore.get()
                 Log.d(TAG, mInstalledList.joinToString(","))
                 val newInstalledList =
