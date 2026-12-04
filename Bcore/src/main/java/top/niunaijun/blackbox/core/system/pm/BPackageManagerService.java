@@ -673,7 +673,7 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
             String packageName = packageArchiveInfo.packageName;
             synchronized (mPackages) {
                 BPackageSettings existing = mPackages.get(packageName);
-                if (existing != null) {
+                if (existing != null && !AppSystemEnv.isGooglePackage(packageName)) {
                     for (int owner : existing.getUserIds()) {
                         if (existing.getInstalled(owner) &&
                                 BridgePolicy.isTestUser(owner) != BridgePolicy.isTestUser(userId)) {
@@ -682,8 +682,8 @@ public class BPackageManagerService extends IBPackageManagerService.Stub impleme
                     }
                 }
             }
-            if (AppSystemEnv.isHostGooglePackage(packageName)) {
-                return result.installError(packageName, "BlackBox uses the Google Play components installed on the device.");
+            if (AppSystemEnv.isGooglePackage(packageName) && option.isFlag(InstallOption.FLAG_SYSTEM)) {
+                return result.installError(packageName, "Cloning host system Google Play components is unsupported; install a virtual GMS / microG APK file instead.");
             }
             String hostPackageName = BlackBoxCore.getHostPkg();
             if (packageName.equals(hostPackageName)) {

@@ -100,7 +100,10 @@ public class PackageManagerCompat {
                 final ActivityInfo[] res = new ActivityInfo[N];
                 for (int i = 0; i < N; i++) {
                     final BPackage.Activity a = p.activities.get(i);
-                    res[num++] = generateActivityInfo(a, flags, state, userId);
+                    ActivityInfo info = generateActivityInfo(a, flags, state, userId, pi.applicationInfo);
+                    if (info != null) {
+                        res[num++] = info;
+                    }
                 }
                 pi.activities = ArrayUtils.trimToSize(res, num);
             }
@@ -113,7 +116,10 @@ public class PackageManagerCompat {
                 final ActivityInfo[] res = new ActivityInfo[N];
                 for (int i = 0; i < N; i++) {
                     final BPackage.Activity a = p.receivers.get(i);
-                    res[num++] = generateActivityInfo(a, flags, state, userId);
+                    ActivityInfo info = generateActivityInfo(a, flags, state, userId, pi.applicationInfo);
+                    if (info != null) {
+                        res[num++] = info;
+                    }
                 }
                 pi.receivers = ArrayUtils.trimToSize(res, num);
             }
@@ -126,7 +132,7 @@ public class PackageManagerCompat {
                 final ServiceInfo[] res = new ServiceInfo[N];
                 for (int i = 0; i < N; i++) {
                     final BPackage.Service s = p.services.get(i);
-                    ServiceInfo serviceInfo = generateServiceInfo(s, flags, state, userId);
+                    ServiceInfo serviceInfo = generateServiceInfo(s, flags, state, userId, pi.applicationInfo);
                     if (serviceInfo != null) {
                         res[num++] = serviceInfo;
                     }
@@ -142,7 +148,7 @@ public class PackageManagerCompat {
                 final ProviderInfo[] res = new ProviderInfo[N];
                 for (int i = 0; i < N; i++) {
                     final BPackage.Provider pr = p.providers.get(i);
-                    ProviderInfo providerInfo = generateProviderInfo(pr, flags, state, userId);
+                    ProviderInfo providerInfo = generateProviderInfo(pr, flags, state, userId, pi.applicationInfo);
                     if (providerInfo != null) {
                         res[num++] = providerInfo;
                     }
@@ -182,22 +188,31 @@ public class PackageManagerCompat {
                 }
             }
         }
-        PackageInfo base = null;
-        try {
-            base = BlackBoxCore.getContext().getPackageManager().getPackageInfo(p.packageName, flags);
-        } catch (PackageManager.NameNotFoundException ignored) {
-        }
-        if ((flags & PackageManager.GET_SIGNATURES) != 0) {
-            if (base == null) {
-                pi.signatures = p.mSignatures;
-            } else {
-                pi.signatures = base.signatures;
+        int sigFlags = flags & (PackageManager.GET_SIGNATURES
+                | (BuildCompat.isPie() ? PackageManager.GET_SIGNING_CERTIFICATES : 0));
+        if (sigFlags != 0) {
+            PackageInfo base = null;
+            try {
+                base = BlackBoxCore.getContext().getPackageManager().getPackageInfo(p.packageName, sigFlags);
+            } catch (Throwable ignored) {
             }
-        }
-        if (BuildCompat.isPie()) {
-            if ((flags & PackageManager.GET_SIGNING_CERTIFICATES) != 0) {
-                if (base == null) {
-                    Signature[] sigs = p.mSigningDetails != null ? p.mSigningDetails.signatures : p.mSignatures;
+            Signature[] spoofedSignatures = resolveFakeGoogleSignatures(p);
+            if ((flags & PackageManager.GET_SIGNATURES) != 0) {
+                if (base != null && base.signatures != null && base.signatures.length > 0) {
+                    pi.signatures = base.signatures;
+                } else if (spoofedSignatures != null) {
+                    pi.signatures = spoofedSignatures;
+                } else {
+                    pi.signatures = p.mSignatures;
+                }
+            }
+            if (BuildCompat.isPie() && (flags & PackageManager.GET_SIGNING_CERTIFICATES) != 0) {
+                if (base != null && base.signingInfo != null) {
+                    pi.signingInfo = base.signingInfo;
+                } else {
+                    Signature[] sigs = spoofedSignatures != null
+                            ? spoofedSignatures
+                            : (p.mSigningDetails != null ? p.mSigningDetails.signatures : p.mSignatures);
                     PackageParser.SigningDetails signingDetails = null;
                     try {
                         signingDetails = Reflector.on(PackageParser.SigningDetails.class)
@@ -227,15 +242,35 @@ public class PackageManagerCompat {
                         }
                         pi.signingInfo = BRSigningInfo.get()._new(signingDetails);
                     }
-                } else {
-                    pi.signingInfo = base.signingInfo;
                 }
             }
         }
         return pi;
     }
 
+    private static Signature[] resolveFakeGoogleSignatures(BPackage p) {
+        if (p == null || !top.niunaijun.blackbox.core.env.AppSystemEnv.isGooglePackage(p.packageName)) {
+            return null;
+        }
+        if (p.mAppMetaData == null) {
+            return null;
+        }
+        String fakeSig = p.mAppMetaData.getString("fake-signature");
+        if (fakeSig == null || fakeSig.isEmpty()) {
+            return null;
+        }
+        try {
+            return new Signature[]{new Signature(fakeSig)};
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     public static ActivityInfo generateActivityInfo(BPackage.Activity a, int flags, BPackageUserState state, int userId) {
+        return generateActivityInfo(a, flags, state, userId, null);
+    }
+
+    private static ActivityInfo generateActivityInfo(BPackage.Activity a, int flags, BPackageUserState state, int userId, ApplicationInfo sharedAppInfo) {
         if (!checkUseInstalledOrHidden(flags, state, a.info.applicationInfo)) {
             return null;
         }
@@ -243,11 +278,15 @@ public class PackageManagerCompat {
         ActivityInfo ai = new ActivityInfo(a.info);
         ai.metaData = a.metaData;
         ai.processName = BPackageManagerService.fixProcessName(ai.packageName, ai.processName);
-        ai.applicationInfo = generateApplicationInfo(a.owner, flags, state, userId);
+        ai.applicationInfo = sharedAppInfo != null ? sharedAppInfo : generateApplicationInfo(a.owner, flags, state, userId);
         return ai;
     }
 
     public static ServiceInfo generateServiceInfo(BPackage.Service s, int flags, BPackageUserState state, int userId) {
+        return generateServiceInfo(s, flags, state, userId, null);
+    }
+
+    private static ServiceInfo generateServiceInfo(BPackage.Service s, int flags, BPackageUserState state, int userId, ApplicationInfo sharedAppInfo) {
         if (!checkUseInstalledOrHidden(flags, state, s.info.applicationInfo)) {
             return null;
         }
@@ -255,11 +294,15 @@ public class PackageManagerCompat {
         ServiceInfo si = new ServiceInfo(s.info);
         si.metaData = s.metaData;
         si.processName = BPackageManagerService.fixProcessName(si.packageName, si.processName);
-        si.applicationInfo = generateApplicationInfo(s.owner, flags, state, userId);
+        si.applicationInfo = sharedAppInfo != null ? sharedAppInfo : generateApplicationInfo(s.owner, flags, state, userId);
         return si;
     }
 
     public static ProviderInfo generateProviderInfo(BPackage.Provider p, int flags, BPackageUserState state, int userId) {
+        return generateProviderInfo(p, flags, state, userId, null);
+    }
+
+    private static ProviderInfo generateProviderInfo(BPackage.Provider p, int flags, BPackageUserState state, int userId, ApplicationInfo sharedAppInfo) {
         if (!checkUseInstalledOrHidden(flags, state, p.info.applicationInfo)) {
             return null;
         }
@@ -272,7 +315,7 @@ public class PackageManagerCompat {
         if ((flags & PackageManager.GET_URI_PERMISSION_PATTERNS) == 0) {
             pi.uriPermissionPatterns = null;
         }
-        pi.applicationInfo = generateApplicationInfo(p.owner, flags, state, userId);
+        pi.applicationInfo = sharedAppInfo != null ? sharedAppInfo : generateApplicationInfo(p.owner, flags, state, userId);
         return pi;
     }
 

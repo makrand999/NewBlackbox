@@ -14,9 +14,13 @@ public class IPermissionCheckerProxy extends SimpleSystemServiceProxy {
     @Override
     public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
         if ("checkPermission".equals(method.getName()) && args != null && args.length > 0 && args[0] instanceof String) {
-            Integer override = GuestBridgePlugins.checkPermissionOverride((String) args[0]);
+            String perm = (String) args[0];
+            Integer override = GuestBridgePlugins.checkPermissionOverride(perm);
             if (override != null) {
                 return override == PackageManager.PERMISSION_GRANTED ? 0 : 2;
+            }
+            if ("android.permission.FAKE_PACKAGE_SIGNATURE".equals(perm)) {
+                return 0;
             }
         }
         return super.invoke(proxy, method, args);

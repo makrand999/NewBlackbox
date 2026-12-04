@@ -253,7 +253,7 @@ final class AdbCommandExecutor {
                         + "  logcat [-d] [-t N] [filter] | dumpsys window | dumpsys meminfo [pkg|pid] [--json]\n"
                         + "  ps | pidof <pkg>\n"
                         + "  ls / rm / cat / mkdir (for /data/local/tmp, /sdcard, /guest/<scope>/..., /proc/...)\n"
-                        + "  blackbox status|arm|disarm|release|attach|launch|stop|ui|inspect|trace|threads|meminfo|proc|failure|notifications|netlogs|clone|snapshot|plugin|hook|cmd\n"
+                        + "  blackbox status|arm|disarm|release|attach|launch|stop|ui|inspect|trace|threads|meminfo|proc|failure|notifications|netlogs|clone|snapshot|plugin|hook|gms|cmd\n"
         );
     }
 
@@ -1328,6 +1328,8 @@ final class AdbCommandExecutor {
             }
             case "hook":
                 return cmdBlackBoxHook(args.subList(1, args.size()), io);
+            case "gms":
+                return cmdBlackBoxGms(args.subList(1, args.size()), io);
             case "cmd": {
                 if (args.size() < 2) {
                     io.stderr("usage: blackbox cmd <command> [json_args]\n"
@@ -1345,6 +1347,70 @@ final class AdbCommandExecutor {
             }
             default:
                 io.stderr("unknown blackbox subcommand: " + sub + "\n");
+                return 1;
+        }
+    }
+
+    private int cmdBlackBoxGms(List<String> args, ShellIo io) throws Exception {
+        if (args.isEmpty() || "help".equals(args.get(0)) || "--help".equals(args.get(0))) {
+            io.stdout(
+                    "NewBlackbox Virtual GMS / microG commands:\n"
+                            + "  blackbox gms status [user_id]\n"
+                            + "  blackbox gms install </data/local/tmp/microg.apk> [user_id]\n"
+                            + "  blackbox gms uninstall [package_name] [user_id]\n"
+                            + "  blackbox gms open [user_id]\n"
+            );
+            return 0;
+        }
+        String action = args.get(0);
+        switch (action) {
+            case "status": {
+                JSONObject req = new JSONObject();
+                if (args.size() >= 2) req.put("user_id", Integer.parseInt(args.get(1)));
+                io.stdout(execJson("gms_status", req, 10_000).toString(2) + "\n");
+                return 0;
+            }
+            case "install": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox gms install </data/local/tmp/microg.apk> [user_id]\n");
+                    return 1;
+                }
+                File apkFile = resolveLocalPath(args.get(1));
+                if (apkFile == null || !apkFile.isFile()) {
+                    io.stderr("apk file not found: " + args.get(1) + "\n");
+                    return 1;
+                }
+                JSONObject req = new JSONObject();
+                if (args.size() >= 3) req.put("user_id", Integer.parseInt(args.get(2)));
+                try (ParcelFileDescriptor pfd = ParcelFileDescriptor.open(apkFile, ParcelFileDescriptor.MODE_READ_ONLY)) {
+                    io.stdout(unwrapResult(bridge.execute("install_gms_apk", req, pfd, null, 60_000)).toString(2) + "\n");
+                }
+                return 0;
+            }
+            case "uninstall": {
+                JSONObject req = new JSONObject();
+                if (args.size() >= 2) {
+                    String a1 = args.get(1);
+                    if (a1.matches("[0-9]+")) {
+                        req.put("user_id", Integer.parseInt(a1));
+                    } else {
+                        req.put("package_name", a1);
+                        if (args.size() >= 3) req.put("user_id", Integer.parseInt(args.get(2)));
+                    }
+                }
+                io.stdout(execJson("uninstall_gms", req, 30_000).toString(2) + "\n");
+                return 0;
+            }
+            case "open": {
+                int userId = args.size() >= 2 ? Integer.parseInt(args.get(1)) : 0;
+                execJson("attach_app",
+                        new JSONObject().put("user_id", userId).put("package_name", "com.google.android.gms"),
+                        15_000);
+                io.stdout(execJson("launch", new JSONObject(), 30_000).toString(2) + "\n");
+                return 0;
+            }
+            default:
+                io.stderr("unknown gms action: " + action + " (try 'blackbox gms help')\n");
                 return 1;
         }
     }

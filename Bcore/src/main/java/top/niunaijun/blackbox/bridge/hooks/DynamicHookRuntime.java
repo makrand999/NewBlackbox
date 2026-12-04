@@ -131,7 +131,13 @@ public final class DynamicHookRuntime {
         }
         sAppliedRules = appliedRules;
 
-        ClassLoader guestLoader = packageContext != null ? packageContext.getClassLoader() : null;
+        ClassLoader guestLoader = null;
+        if (packageContext != null) {
+            try {
+                guestLoader = packageContext.getClassLoader();
+            } catch (Throwable ignored) {
+            }
+        }
         JSONArray appliedDex = new JSONArray();
         for (int i = 0; i < allDex.length(); i++) {
             JSONObject dexMeta = allDex.optJSONObject(i);

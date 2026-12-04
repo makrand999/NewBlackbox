@@ -171,6 +171,12 @@ public class IPackageManagerProxy extends BinderInvocationStub {
     public static class GetPackageUid extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            if (args != null && args.length > 0 && args[0] instanceof String) {
+                String pkg = (String) args[0];
+                if (BlackBoxCore.getBPackageManager().isInstalled(pkg, BActivityThread.getUserId())) {
+                    return BlackBoxCore.getHostUid();
+                }
+            }
             MethodParameterUtils.replaceFirstAppPkg(args);
             return method.invoke(who, args);
         }
@@ -347,6 +353,18 @@ public class IPackageManagerProxy extends BinderInvocationStub {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             int origUid = (Integer) args[0];
+            if (origUid == BlackBoxCore.getHostUid()
+                    && AppSystemEnv.isGooglePackage(BActivityThread.getAppPackageName())) {
+                List<PackageInfo> installed = BlackBoxCore.getBPackageManager()
+                        .getInstalledPackages(0, BActivityThread.getUserId());
+                if (installed != null && !installed.isEmpty()) {
+                    String[] names = new String[installed.size()];
+                    for (int i = 0; i < installed.size(); i++) {
+                        names[i] = installed.get(i).packageName;
+                    }
+                    return names;
+                }
+            }
             int queryUid = (origUid == BlackBoxCore.getHostUid()) ? BActivityThread.getBUid() : origUid;
             String[] packagesForUid = BlackBoxCore.getBPackageManager().getPackagesForUid(queryUid);
             Slog.d(TAG, queryUid + " , " + BActivityThread.getAppProcessName() + " GetPackagesForUid: " + Arrays.toString(packagesForUid));
@@ -406,26 +424,29 @@ public class IPackageManagerProxy extends BinderInvocationStub {
             if (bridgeOverride != null) {
                 return bridgeOverride;
             }
-            
-            
+            if ("android.permission.FAKE_PACKAGE_SIGNATURE".equals(permission)
+                    && AppSystemEnv.isGooglePackage(packageName)) {
+                return PackageManager.PERMISSION_GRANTED;
+            }
+
             if (isAudioPermission(permission)) {
                 Slog.d(TAG, "SimpleAudioPermissionHook: Granting audio permission: " + permission + " to " + packageName);
                 return PackageManager.PERMISSION_GRANTED;
             }
 
-            
             if (isStorageOrMediaPermission(permission)) {
                 Slog.d(TAG, "SimpleAudioPermissionHook: Granting storage/media permission: " + permission + " to " + packageName);
                 return PackageManager.PERMISSION_GRANTED;
             }
-            
-            
+
             if (isNotificationOrXiaomiPermission(permission)) {
                 Slog.d(TAG, "SimpleAudioPermissionHook: Granting notification/Xiaomi permission: " + permission + " to " + packageName);
                 return PackageManager.PERMISSION_GRANTED;
             }
-            
-            
+
+            if (packageName != null && BlackBoxCore.getBPackageManager().isInstalled(packageName, BActivityThread.getUserId())) {
+                args[1] = BlackBoxCore.getHostPkg();
+            }
             return method.invoke(who, args);
         }
     }
@@ -440,26 +461,29 @@ public class IPackageManagerProxy extends BinderInvocationStub {
             if (bridgeOverride != null) {
                 return bridgeOverride;
             }
-            
-            
+            if ("android.permission.FAKE_PACKAGE_SIGNATURE".equals(permission)
+                    && AppSystemEnv.isGooglePackage(packageName)) {
+                return PackageManager.PERMISSION_GRANTED;
+            }
+
             if (isAudioPermission(permission)) {
                 Slog.d(TAG, "CheckSelfPermission: Granting audio permission: " + permission + " to " + packageName);
                 return PackageManager.PERMISSION_GRANTED;
             }
 
-            
             if (isStorageOrMediaPermission(permission)) {
                 Slog.d(TAG, "CheckSelfPermission: Granting storage/media permission: " + permission + " to " + packageName);
                 return PackageManager.PERMISSION_GRANTED;
             }
-            
-            
+
             if (isNotificationOrXiaomiPermission(permission)) {
                 Slog.d(TAG, "CheckSelfPermission: Granting notification/Xiaomi permission: " + permission + " to " + packageName);
                 return PackageManager.PERMISSION_GRANTED;
             }
-            
-            
+
+            if (packageName != null && BlackBoxCore.getBPackageManager().isInstalled(packageName, BActivityThread.getUserId())) {
+                args[1] = BlackBoxCore.getHostPkg();
+            }
             return method.invoke(who, args);
         }
     }

@@ -368,7 +368,7 @@ public final class BridgeBrokerService extends Service {
                 "get_guest_launch_trace", "list_guest_files", "read_guest_file", "get_guest_meminfo",
                 "list_guest_proc", "read_guest_proc", "list_installed_apps",
                 "list_host_apps", "list_snapshots", "memory_list", "memory_dump", "memory_read",
-                "list_hooks", "get_hook_status").contains(command);
+                "list_hooks", "get_hook_status", "gms_status").contains(command);
     }
 
     private Bundle execute(JSONObject params, ParcelFileDescriptor asset,
@@ -426,6 +426,9 @@ public final class BridgeBrokerService extends Service {
             case "install_hook_dex": return installHookDex(args, asset);
             case "delete_hook_dex": return deleteHookDex(args);
             case "clear_hooks": return clearHooks();
+            case "gms_status": return gmsStatus(args);
+            case "install_gms_apk": return installGmsApk(args, asset);
+            case "uninstall_gms": return uninstallGms(args);
             case "get_logs": return readLogs(args, operationDeadline);
             case "get_failure_bundle": return readFailureBundle();
             case "get_notifications": return readNotifications(args);
@@ -772,7 +775,7 @@ public final class BridgeBrokerService extends Service {
         int remaining = offset;
         for (PackageInfo info : installed) {
             if (info.packageName == null || info.applicationInfo == null) continue;
-            if (hostPkg.equals(info.packageName) || AppSystemEnv.isHostGooglePackage(info.packageName)) continue;
+            if (hostPkg.equals(info.packageName) || AppSystemEnv.isGooglePackage(info.packageName)) continue;
             int flags = info.applicationInfo.flags;
             boolean system = (flags & ApplicationInfo.FLAG_SYSTEM) != 0
                     && (flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0;
@@ -804,7 +807,7 @@ public final class BridgeBrokerService extends Service {
         if (!unlocked()) return GuestBridgeUi.error("device_not_ready");
         if (userId >= 0 && !BridgePolicy.isTestUser(userId)) return GuestBridgeUi.error("operation_conflict");
         String targetPkg = args.getString("package_name");
-        if (getPackageName().equals(targetPkg) || AppSystemEnv.isHostGooglePackage(targetPkg)) {
+        if (getPackageName().equals(targetPkg) || AppSystemEnv.isGooglePackage(targetPkg)) {
             return GuestBridgeUi.error("artifact_rejected");
         }
         PackageInfo hostInfo;
@@ -1837,6 +1840,111 @@ public final class BridgeBrokerService extends Service {
         JSONObject res = top.niunaijun.blackbox.bridge.hooks.BridgeHookStore.clearAll(this);
         log("hook.cleared");
         return GuestBridgeUi.value(res);
+    }
+
+    private int resolveGmsUserId(JSONObject args) {
+        if (args != null && args.has("user_id") && !args.isNull("user_id")) {
+            return args.optInt("user_id", 0);
+        }
+        return userId >= 0 ? userId : 0;
+    }
+
+    private Bundle gmsStatus(JSONObject args) throws Exception {
+        int targetUser = resolveGmsUserId(args);
+        String[] gmsPkgs = {"com.google.android.gms", "com.android.vending", "com.google.android.gsf"};
+        JSONObject pkgs = new JSONObject();
+        boolean anyInstalled = false;
+        for (String pkg : gmsPkgs) {
+            boolean installed = BlackBoxCore.getBPackageManager().isInstalled(pkg, targetUser);
+            JSONObject entry = new JSONObject().put("installed", installed);
+            if (installed) {
+                anyInstalled = true;
+                PackageInfo info = BlackBoxCore.getBPackageManager().getPackageInfo(pkg, 0, targetUser);
+                if (info != null) {
+                    long vc = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? info.getLongVersionCode() : info.versionCode;
+                    entry.put("version_code", vc);
+                    if (info.versionName != null) entry.put("version_name", info.versionName);
+                }
+            }
+            pkgs.put(pkg, entry);
+        }
+        return GuestBridgeUi.value(new JSONObject()
+                .put("user_id", targetUser)
+                .put("virtual_gms_active", anyInstalled)
+                .put("packages", pkgs));
+    }
+
+    private Bundle installGmsApk(JSONObject args, ParcelFileDescriptor asset) throws Exception {
+        if (asset == null) {
+            return GuestBridgeUi.error("artifact_rejected");
+        }
+        int targetUser = resolveGmsUserId(args);
+        File tmpDir = new File(directory, "gms-stage");
+        if (!tmpDir.isDirectory() && !tmpDir.mkdirs()) {
+            return GuestBridgeUi.error("device_not_ready");
+        }
+        File staged = new File(tmpDir, "gms-" + System.nanoTime() + ".apk");
+        try {
+            try (ParcelFileDescriptor.AutoCloseInputStream in = new ParcelFileDescriptor.AutoCloseInputStream(asset);
+                 FileOutputStream out = new FileOutputStream(staged)) {
+                byte[] buf = new byte[64 * 1024];
+                long total = 0;
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    total += n;
+                    if (total > MAX_APK) {
+                        return GuestBridgeUi.error("artifact_rejected");
+                    }
+                    out.write(buf, 0, n);
+                }
+            }
+            PackageInfo archive = getPackageManager().getPackageArchiveInfo(staged.getAbsolutePath(), 0);
+            if (archive == null || archive.packageName == null || !AppSystemEnv.isGooglePackage(archive.packageName)) {
+                return GuestBridgeUi.error("invalid_gms_apk: expected com.google.android.gms, com.android.vending, or com.google.android.gsf");
+            }
+            InstallResult installResult = BlackBoxCore.get().installPackageAsUser(staged, targetUser);
+            if (installResult == null || !installResult.success) {
+                String msg = installResult != null && installResult.msg != null ? installResult.msg : "install_failed";
+                return GuestBridgeUi.error("gms_install_failed: " + msg);
+            }
+            long vc = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? archive.getLongVersionCode() : archive.versionCode;
+            log("gms.installed");
+            return GuestBridgeUi.value(new JSONObject()
+                    .put("installed", true)
+                    .put("package_name", archive.packageName)
+                    .put("user_id", targetUser)
+                    .put("version_code", vc)
+                    .put("version_name", archive.versionName == null ? "" : archive.versionName));
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            staged.delete();
+        }
+    }
+
+    private Bundle uninstallGms(JSONObject args) throws Exception {
+        int targetUser = resolveGmsUserId(args);
+        String singlePkg = args.optString("package_name", "").trim();
+        String[] targets;
+        if (!singlePkg.isEmpty()) {
+            if (!AppSystemEnv.isGooglePackage(singlePkg)) {
+                return GuestBridgeUi.error("invalid_gms_package: " + singlePkg);
+            }
+            targets = new String[]{singlePkg};
+        } else {
+            targets = new String[]{"com.google.android.gms", "com.android.vending", "com.google.android.gsf"};
+        }
+        JSONArray removed = new JSONArray();
+        for (String pkg : targets) {
+            if (BlackBoxCore.getBPackageManager().isInstalled(pkg, targetUser)) {
+                BlackBoxCore.get().stopPackage(pkg, targetUser);
+                BlackBoxCore.get().uninstallPackageAsUser(pkg, targetUser);
+                removed.put(pkg);
+            }
+        }
+        log("gms.uninstalled");
+        return GuestBridgeUi.value(new JSONObject()
+                .put("user_id", targetUser)
+                .put("uninstalled", removed));
     }
 
     private void log(String type) {

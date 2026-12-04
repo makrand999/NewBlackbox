@@ -189,10 +189,6 @@ import top.niunaijun.blackbox.utils.compat.PackageParserCompat;
     }
 
     public void scanPackage(String packageName) {
-        // Leave old profile data on disk while resolving these packages through Android.
-        if (AppSystemEnv.isHostGooglePackage(packageName)) {
-            return;
-        }
         synchronized (mPackages) {
             updatePackageLP(BEnvironment.getAppDir(packageName));
         }

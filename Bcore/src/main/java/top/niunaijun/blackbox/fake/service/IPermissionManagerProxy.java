@@ -97,12 +97,22 @@ public class IPermissionManagerProxy extends BinderInvocationStub {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             if (args != null && args.length > 0 && args[0] instanceof String) {
-                Integer override = top.niunaijun.blackbox.bridge.GuestBridgePlugins.checkPermissionOverride((String) args[0]);
+                String perm = (String) args[0];
+                Integer override = top.niunaijun.blackbox.bridge.GuestBridgePlugins.checkPermissionOverride(perm);
                 if (override != null) {
                     return override;
                 }
+                if ("android.permission.FAKE_PACKAGE_SIGNATURE".equals(perm)) {
+                    return PackageManager.PERMISSION_GRANTED;
+                }
             }
             if (replacePkg) {
+                if (args != null && args.length > 1 && args[1] instanceof String) {
+                    String pkg = (String) args[1];
+                    if (BlackBoxCore.getBPackageManager().isInstalled(pkg, top.niunaijun.blackbox.app.BActivityThread.getUserId())) {
+                        args[1] = BlackBoxCore.getHostPkg();
+                    }
+                }
                 MethodParameterUtils.replaceFirstAppPkg(args);
             }
             return method.invoke(who, args);

@@ -437,6 +437,11 @@ const validators = {
   delete_hook_dex: args => only(args, 'id', 'all') &&
     ((args.all === true && args.id === undefined) || (args.all === undefined && isId(args.id))),
   clear_hooks: noArgs,
+  gms_status: args => only(args, 'user_id') &&
+    (args.user_id === undefined || isInteger(args.user_id, 0, 19999)),
+  uninstall_gms: args => only(args, 'user_id', 'package_name') &&
+    (args.user_id === undefined || isInteger(args.user_id, 0, 19999)) &&
+    (args.package_name === undefined || ['com.google.android.gms', 'com.android.vending', 'com.google.android.gsf'].includes(args.package_name)),
 };
 
 export const isMutation = command =>
@@ -445,7 +450,7 @@ export const isMutation = command =>
     'get_guest_launch_trace', 'list_guest_files', 'read_guest_file', 'get_guest_meminfo',
     'list_guest_proc', 'read_guest_proc', 'list_installed_apps',
     'list_host_apps', 'list_snapshots', 'memory_list', 'memory_dump', 'memory_read',
-    'list_hooks', 'get_hook_status'].includes(command);
+    'list_hooks', 'get_hook_status', 'gms_status'].includes(command);
 
 export function validateCommand(body) {
   requireValid(isObject(body) && typeof body.command === 'string' &&
