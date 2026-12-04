@@ -416,6 +416,27 @@ const validators = {
     memoryRegion(args) && offset(args) && isInteger(args.length, 1, maxRegionBytes - args.offset),
   memory_write: validMemoryWrite,
   configure_plugins: validPlugins,
+  list_hooks: args => only(args, 'package_name') &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)),
+  get_hook_status: noArgs,
+  upsert_hook_rule: args => only(args, 'id', 'enabled', 'package_name', 'type', 'config') &&
+    isId(args.id) &&
+    (args.enabled === undefined || typeof args.enabled === 'boolean') &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    ['bound_binder', 'service_method', 'build_field', 'uncaught_exception_guard'].includes(args.type) &&
+    isObject(args.config),
+  delete_hook_rule: args => only(args, 'id', 'all') &&
+    ((args.all === true && args.id === undefined) || (args.all === undefined && isId(args.id))),
+  install_hook_dex: args => only(args, 'id', 'entry_class', 'package_name', 'enabled', 'config', 'dex_base64') &&
+    isId(args.id) &&
+    boundedStr(args.entry_class, 256) &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    (args.enabled === undefined || typeof args.enabled === 'boolean') &&
+    (args.config === undefined || isObject(args.config)) &&
+    typeof args.dex_base64 === 'string' && args.dex_base64.length >= 16 && args.dex_base64.length <= 262144,
+  delete_hook_dex: args => only(args, 'id', 'all') &&
+    ((args.all === true && args.id === undefined) || (args.all === undefined && isId(args.id))),
+  clear_hooks: noArgs,
 };
 
 export const isMutation = command =>
@@ -423,7 +444,8 @@ export const isMutation = command =>
     'get_network_logs', 'wait_for', 'inspect_guest', 'sample_guest_threads',
     'get_guest_launch_trace', 'list_guest_files', 'read_guest_file', 'get_guest_meminfo',
     'list_guest_proc', 'read_guest_proc', 'list_installed_apps',
-    'list_host_apps', 'list_snapshots', 'memory_list', 'memory_dump', 'memory_read'].includes(command);
+    'list_host_apps', 'list_snapshots', 'memory_list', 'memory_dump', 'memory_read',
+    'list_hooks', 'get_hook_status'].includes(command);
 
 export function validateCommand(body) {
   requireValid(isObject(body) && typeof body.command === 'string' &&

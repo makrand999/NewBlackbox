@@ -69,6 +69,8 @@ public final class TransportService extends Service {
             "list_guest_files", "read_guest_file", "write_guest_file", "delete_guest_file",
             "get_guest_meminfo", "list_guest_proc", "read_guest_proc",
             "create_snapshot", "list_snapshots", "delete_snapshot", "configure_plugins",
+            "list_hooks", "get_hook_status", "upsert_hook_rule", "delete_hook_rule",
+            "install_hook_dex", "delete_hook_dex", "clear_hooks",
             "list_installed_apps", "attach_app", "list_host_apps", "clone_host_app", "send_broadcast",
             "memory_list", "memory_dump", "memory_read", "memory_write"
     };

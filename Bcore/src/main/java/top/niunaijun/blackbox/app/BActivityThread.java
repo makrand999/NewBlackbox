@@ -485,6 +485,7 @@ public class BActivityThread extends IBActivityThread.Stub {
         Application application;
         try {
             top.niunaijun.blackbox.bridge.GuestBridgePlugins.installForGuestProcess();
+            top.niunaijun.blackbox.bridge.hooks.DynamicHookRuntime.installForGuestProcess(packageContext);
             onBeforeCreateApplication(packageName, processName, packageContext);
             
             

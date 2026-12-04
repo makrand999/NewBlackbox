@@ -355,7 +355,14 @@ public class IActivityManagerProxy extends ClassInvocationStub {
     public static Object BindServiceCommon(Object who, Method method, Object[] args,int callingPackageIndex) throws Throwable {
         Intent intent = (Intent) args[2];
         if (AppSystemEnv.targetsHostGooglePackage(intent)) {
-            args[callingPackageIndex] = BlackBoxCore.getHostPkg();
+            if (callingPackageIndex >= 0 && callingPackageIndex < args.length && args[callingPackageIndex] instanceof String) {
+                args[callingPackageIndex] = BlackBoxCore.getHostPkg();
+            }
+            if (args.length > 4 && args[4] instanceof IServiceConnection
+                    && top.niunaijun.blackbox.bridge.hooks.DynamicHookRuntime.hasBoundBinderInterceptors()) {
+                IServiceConnection connection = (IServiceConnection) args[4];
+                args[4] = ServiceConnectionDelegate.createHostProxy(connection, intent);
+            }
             return method.invoke(who, args);
         }
         try {
@@ -412,6 +419,13 @@ public class IActivityManagerProxy extends ClassInvocationStub {
                 if (proxyIntent != null) {
                     args[2] = proxyIntent;
                     return method.invoke(who, args);
+                }
+            }
+            if (args.length > 4 && args[4] instanceof IServiceConnection
+                    && top.niunaijun.blackbox.bridge.hooks.DynamicHookRuntime.hasBoundBinderInterceptors()) {
+                IServiceConnection hostConn = (IServiceConnection) args[4];
+                if (!(hostConn instanceof ServiceConnectionDelegate)) {
+                    args[4] = ServiceConnectionDelegate.createHostProxy(hostConn, intent);
                 }
             }
             if (callingPackageIndex >= 0 && callingPackageIndex < args.length && args[callingPackageIndex] instanceof String) {

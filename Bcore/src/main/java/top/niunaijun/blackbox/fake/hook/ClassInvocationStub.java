@@ -8,6 +8,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 import top.niunaijun.blackbox.utils.MethodParameterUtils;
 
@@ -16,6 +17,7 @@ public abstract class ClassInvocationStub implements InvocationHandler, IInjectH
     public static final String TAG = ClassInvocationStub.class.getSimpleName();
 
     private final Map<String, MethodHook> mMethodHookMap = new HashMap<>();
+    private final Map<String, MethodHook> mDynamicMethodHookMap = new ConcurrentHashMap<>();
     private Object mBase;
     private Object mProxyInvocation;
     private boolean onlyProxy;
@@ -100,18 +102,26 @@ public abstract class ClassInvocationStub implements InvocationHandler, IInjectH
         mMethodHookMap.put(name, methodHook);
     }
 
+    public void addDynamicMethodHook(String name, MethodHook methodHook) {
+        if (name != null && methodHook != null) {
+            mDynamicMethodHookMap.put(name, methodHook);
+        }
+    }
+
     @Override
     public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-
-
-
-
-
-
-
-
-
-
+        MethodHook dynamicHook = mDynamicMethodHookMap.get(method.getName());
+        if (dynamicHook == null) {
+            dynamicHook = mDynamicMethodHookMap.get("*");
+        }
+        if (dynamicHook != null && dynamicHook.isEnable()) {
+            Object dynBefore = dynamicHook.beforeHook(mBase, method, args);
+            if (dynBefore != null) {
+                return dynBefore;
+            }
+            Object dynResult = dynamicHook.hook(mBase, method, args);
+            return dynamicHook.afterHook(dynResult);
+        }
 
         MethodHook methodHook = mMethodHookMap.get(method.getName());
         if (methodHook == null || !methodHook.isEnable()) {

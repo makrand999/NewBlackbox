@@ -259,6 +259,34 @@ public class HookManager {
         mInjectors.put(injectHook.getClass(), injectHook);
     }
 
+    public void registerDynamicInjector(IInjectHook injectHook) {
+        if (injectHook == null) return;
+        mInjectors.put(injectHook.getClass(), injectHook);
+        injectHook.injectHook();
+    }
+
+    public ClassInvocationStub findClassInvocationStub(String serviceOrProxyName) {
+        if (serviceOrProxyName == null || serviceOrProxyName.isEmpty()) return null;
+        try {
+            Map<String, android.os.IBinder> cache = black.android.os.BRServiceManager.get().sCache();
+            if (cache != null) {
+                android.os.IBinder cached = cache.get(serviceOrProxyName);
+                if (cached instanceof ClassInvocationStub) {
+                    return (ClassInvocationStub) cached;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        for (IInjectHook hook : mInjectors.values()) {
+            if (!(hook instanceof ClassInvocationStub)) continue;
+            Class<?> cls = hook.getClass();
+            if (serviceOrProxyName.equals(cls.getSimpleName()) || serviceOrProxyName.equals(cls.getName())) {
+                return (ClassInvocationStub) hook;
+            }
+        }
+        return null;
+    }
+
     void injectAll() {
         for (IInjectHook value : mInjectors.values()) {
             try {

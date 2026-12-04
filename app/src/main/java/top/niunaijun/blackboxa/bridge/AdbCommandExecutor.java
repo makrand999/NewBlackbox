@@ -253,7 +253,7 @@ final class AdbCommandExecutor {
                         + "  logcat [-d] [-t N] [filter] | dumpsys window | dumpsys meminfo [pkg|pid] [--json]\n"
                         + "  ps | pidof <pkg>\n"
                         + "  ls / rm / cat / mkdir (for /data/local/tmp, /sdcard, /guest/<scope>/..., /proc/...)\n"
-                        + "  blackbox status|arm|disarm|release|ui|inspect|trace|threads|meminfo|proc|failure|notifications|netlogs|clone|snapshot|plugin|cmd\n"
+                        + "  blackbox status|arm|disarm|release|attach|launch|stop|ui|inspect|trace|threads|meminfo|proc|failure|notifications|netlogs|clone|snapshot|plugin|hook|cmd\n"
         );
     }
 
@@ -1238,6 +1238,30 @@ final class AdbCommandExecutor {
                 bridge.releaseLocalLease();
                 io.stdout("released\n");
                 return 0;
+            case "attach": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox attach <package_name> [user_id]\n");
+                    return 1;
+                }
+                int userId = args.size() >= 3 ? Integer.parseInt(args.get(2)) : 0;
+                io.stdout(execJson("attach_app",
+                        new JSONObject().put("user_id", userId).put("package_name", args.get(1)),
+                        15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "launch": {
+                if (args.size() >= 2) {
+                    int userId = args.size() >= 3 ? Integer.parseInt(args.get(2)) : 0;
+                    execJson("attach_app",
+                            new JSONObject().put("user_id", userId).put("package_name", args.get(1)),
+                            15_000);
+                }
+                io.stdout(execJson("launch", new JSONObject(), 30_000).toString(2) + "\n");
+                return 0;
+            }
+            case "stop":
+                io.stdout(execJson("stop", new JSONObject(), 15_000).toString(2) + "\n");
+                return 0;
             case "ui":
                 io.stdout(execJson("get_ui_tree", new JSONObject(), 15_000).toString(2) + "\n");
                 return 0;
@@ -1302,9 +1326,16 @@ final class AdbCommandExecutor {
                 io.stdout(execJson("configure_plugins", cfg, 20_000).toString(2) + "\n");
                 return 0;
             }
+            case "hook":
+                return cmdBlackBoxHook(args.subList(1, args.size()), io);
             case "cmd": {
                 if (args.size() < 2) {
-                    io.stderr("usage: blackbox cmd <command> [json_args]\n");
+                    io.stderr("usage: blackbox cmd <command> [json_args]\n"
+                            + "commands: list_installed_apps, attach_app, launch, stop, reset_state, "
+                            + "get_ui_tree, tap, swipe, type, key, screenshot, get_logs, get_failure_bundle, "
+                            + "inspect_guest, sample_guest_threads, get_guest_launch_trace, "
+                            + "configure_plugins, list_hooks, get_hook_status, upsert_hook_rule, "
+                            + "delete_hook_rule, install_hook_dex, delete_hook_dex, clear_hooks\n");
                     return 1;
                 }
                 String targetCmd = args.get(1);
@@ -1315,6 +1346,127 @@ final class AdbCommandExecutor {
             default:
                 io.stderr("unknown blackbox subcommand: " + sub + "\n");
                 return 1;
+        }
+    }
+
+    private int cmdBlackBoxHook(List<String> args, ShellIo io) throws Exception {
+        if (args.isEmpty() || "help".equals(args.get(0)) || "--help".equals(args.get(0))) {
+            io.stdout(
+                    "NewBlackbox runtime hooks (no APK rebuild required):\n"
+                            + "  blackbox hook list [package_name]\n"
+                            + "  blackbox hook status\n"
+                            + "  blackbox hook add-rule <json> | --file </data/local/tmp/rule.json>\n"
+                            + "  blackbox hook remove-rule <id|--all>\n"
+                            + "  blackbox hook push-dex <id> <entry_class> </data/local/tmp/mod.dex> [package_name] [config_json]\n"
+                            + "  blackbox hook remove-dex <id|--all>\n"
+                            + "  blackbox hook clear\n"
+                            + "Rule types: bound_binder, service_method, build_field, uncaught_exception_guard\n"
+                            + "DEX interface: top.niunaijun.blackbox.bridge.hooks.DynamicHookModule\n"
+            );
+            return 0;
+        }
+        String action = args.get(0);
+        switch (action) {
+            case "list": {
+                JSONObject req = new JSONObject();
+                if (args.size() >= 2) req.put("package_name", args.get(1));
+                io.stdout(execJson("list_hooks", req, 10_000).toString(2) + "\n");
+                return 0;
+            }
+            case "status":
+                io.stdout(execJson("get_hook_status", new JSONObject(), 10_000).toString(2) + "\n");
+                return 0;
+            case "add-rule": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox hook add-rule <json> | --file </data/local/tmp/rule.json>\n");
+                    return 1;
+                }
+                String rawJson;
+                if ("--file".equals(args.get(1)) || "-f".equals(args.get(1))) {
+                    if (args.size() < 3) {
+                        io.stderr("usage: blackbox hook add-rule --file </data/local/tmp/rule.json>\n");
+                        return 1;
+                    }
+                    File f = resolveLocalPath(args.get(2));
+                    if (f == null || !f.isFile()) {
+                        io.stderr("hook rule file not found: " + args.get(2) + "\n");
+                        return 1;
+                    }
+                    rawJson = readFileUtf8(f, 256 * 1024);
+                } else {
+                    rawJson = args.get(1);
+                }
+                io.stdout(execJson("upsert_hook_rule", new JSONObject(rawJson), 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "remove-rule": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox hook remove-rule <id|--all>\n");
+                    return 1;
+                }
+                JSONObject req = "--all".equals(args.get(1))
+                        ? new JSONObject().put("all", true)
+                        : new JSONObject().put("id", args.get(1));
+                io.stdout(execJson("delete_hook_rule", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "push-dex": {
+                if (args.size() < 4) {
+                    io.stderr("usage: blackbox hook push-dex <id> <entry_class> </data/local/tmp/mod.dex> [package_name] [config_json]\n");
+                    return 1;
+                }
+                String id = args.get(1);
+                String entryClass = args.get(2);
+                File dexFile = resolveLocalPath(args.get(3));
+                if (dexFile == null || !dexFile.isFile()) {
+                    io.stderr("dex file not found: " + args.get(3) + "\n");
+                    return 1;
+                }
+                JSONObject req = new JSONObject()
+                        .put("id", id)
+                        .put("entry_class", entryClass)
+                        .put("package_name", args.size() >= 5 ? args.get(4) : "*")
+                        .put("enabled", true);
+                if (args.size() >= 6) {
+                    req.put("config", new JSONObject(args.get(5)));
+                }
+                try (ParcelFileDescriptor pfd = ParcelFileDescriptor.open(dexFile, ParcelFileDescriptor.MODE_READ_ONLY)) {
+                    io.stdout(unwrapResult(bridge.execute("install_hook_dex", req, pfd, null, 20_000)).toString(2) + "\n");
+                }
+                return 0;
+            }
+            case "remove-dex": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox hook remove-dex <id|--all>\n");
+                    return 1;
+                }
+                JSONObject req = "--all".equals(args.get(1))
+                        ? new JSONObject().put("all", true)
+                        : new JSONObject().put("id", args.get(1));
+                io.stdout(execJson("delete_hook_dex", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "clear":
+                io.stdout(execJson("clear_hooks", new JSONObject(), 15_000).toString(2) + "\n");
+                return 0;
+            default:
+                io.stderr("unknown hook action: " + action + " (try 'blackbox hook help')\n");
+                return 1;
+        }
+    }
+
+    private static String readFileUtf8(File file, int maxBytes) throws IOException {
+        try (FileInputStream fis = new FileInputStream(file);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[8192];
+            int n;
+            int total = 0;
+            while ((n = fis.read(buf)) != -1) {
+                total += n;
+                if (total > maxBytes) throw new IOException("file too large");
+                out.write(buf, 0, n);
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
         }
     }
 

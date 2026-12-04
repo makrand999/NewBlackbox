@@ -367,7 +367,8 @@ public final class BridgeBrokerService extends Service {
                 "get_network_logs", "wait_for", "get_ui_tree", "inspect_guest", "sample_guest_threads",
                 "get_guest_launch_trace", "list_guest_files", "read_guest_file", "get_guest_meminfo",
                 "list_guest_proc", "read_guest_proc", "list_installed_apps",
-                "list_host_apps", "list_snapshots", "memory_list", "memory_dump", "memory_read").contains(command);
+                "list_host_apps", "list_snapshots", "memory_list", "memory_dump", "memory_read",
+                "list_hooks", "get_hook_status").contains(command);
     }
 
     private Bundle execute(JSONObject params, ParcelFileDescriptor asset,
@@ -418,6 +419,13 @@ public final class BridgeBrokerService extends Service {
             case "list_snapshots": return listSnapshots(args);
             case "delete_snapshot": return deleteSnapshot(args);
             case "configure_plugins": return configurePlugins(args, operationDeadline);
+            case "list_hooks": return listHooks(args);
+            case "get_hook_status": return getHookStatus();
+            case "upsert_hook_rule": return upsertHookRule(args);
+            case "delete_hook_rule": return deleteHookRule(args);
+            case "install_hook_dex": return installHookDex(args, asset);
+            case "delete_hook_dex": return deleteHookDex(args);
+            case "clear_hooks": return clearHooks();
             case "get_logs": return readLogs(args, operationDeadline);
             case "get_failure_bundle": return readFailureBundle();
             case "get_notifications": return readNotifications(args);
@@ -1733,6 +1741,102 @@ public final class BridgeBrokerService extends Service {
         if (userId >= 0) BridgePlugins.apply(userId, packageName, checked);
         pluginConfiguration = checked;
         return GuestBridgeUi.value(new JSONObject().put("configured", true));
+    }
+
+    private Bundle listHooks(JSONObject args) throws Exception {
+        String filterPkg = args.optString("package_name", "");
+        return GuestBridgeUi.value(top.niunaijun.blackbox.bridge.hooks.BridgeHookStore.snapshot(this, filterPkg));
+    }
+
+    private Bundle getHookStatus() throws Exception {
+        JSONObject status = top.niunaijun.blackbox.bridge.hooks.BridgeHookStore.readGuestStatus(this);
+        if (status.length() == 0) {
+            return GuestBridgeUi.value(new JSONObject().put("available", false));
+        }
+        status.put("available", true);
+        return GuestBridgeUi.value(status);
+    }
+
+    private Bundle upsertHookRule(JSONObject args) throws Exception {
+        try {
+            JSONObject res = top.niunaijun.blackbox.bridge.hooks.BridgeHookStore.upsertRule(this, args);
+            log("hook.rule_saved");
+            return GuestBridgeUi.value(res);
+        } catch (IllegalArgumentException e) {
+            return GuestBridgeUi.error("invalid_hook: " + e.getMessage());
+        }
+    }
+
+    private Bundle deleteHookRule(JSONObject args) throws Exception {
+        try {
+            boolean all = args.optBoolean("all", false);
+            String id = args.optString("id", "");
+            JSONObject res = top.niunaijun.blackbox.bridge.hooks.BridgeHookStore.deleteRule(this, id, all);
+            log("hook.rule_deleted");
+            return GuestBridgeUi.value(res);
+        } catch (IllegalArgumentException e) {
+            return GuestBridgeUi.error("invalid_hook: " + e.getMessage());
+        }
+    }
+
+    private Bundle installHookDex(JSONObject args, ParcelFileDescriptor asset) throws Exception {
+        try {
+            String id = args.optString("id", "").trim();
+            String entryClass = args.optString("entry_class", "").trim();
+            String pkg = args.optString("package_name", "*");
+            boolean enabled = args.optBoolean("enabled", true);
+            JSONObject config = args.optJSONObject("config");
+            byte[] dexBytes;
+            if (asset != null) {
+                try (ParcelFileDescriptor.AutoCloseInputStream in = new ParcelFileDescriptor.AutoCloseInputStream(asset);
+                     ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                    byte[] buf = new byte[16 * 1024];
+                    int n;
+                    int total = 0;
+                    while ((n = in.read(buf)) != -1) {
+                        total += n;
+                        if (total > top.niunaijun.blackbox.bridge.hooks.BridgeHookStore.MAX_DEX_BYTES) {
+                            return GuestBridgeUi.error("artifact_rejected");
+                        }
+                        out.write(buf, 0, n);
+                    }
+                    dexBytes = out.toByteArray();
+                }
+            } else {
+                String b64 = args.optString("dex_base64", "");
+                if (b64.isEmpty()) {
+                    return GuestBridgeUi.error("invalid_hook: missing dex_base64 or asset");
+                }
+                dexBytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT);
+                if (dexBytes.length > top.niunaijun.blackbox.bridge.hooks.BridgeHookStore.MAX_INLINE_DEX_BYTES) {
+                    return GuestBridgeUi.error("artifact_rejected");
+                }
+            }
+            JSONObject res = top.niunaijun.blackbox.bridge.hooks.BridgeHookStore.installDexModule(
+                    this, id, entryClass, pkg, enabled, config, dexBytes);
+            log("hook.dex_installed");
+            return GuestBridgeUi.value(res);
+        } catch (IllegalArgumentException e) {
+            return GuestBridgeUi.error("invalid_hook: " + e.getMessage());
+        }
+    }
+
+    private Bundle deleteHookDex(JSONObject args) throws Exception {
+        try {
+            boolean all = args.optBoolean("all", false);
+            String id = args.optString("id", "");
+            JSONObject res = top.niunaijun.blackbox.bridge.hooks.BridgeHookStore.deleteDexModule(this, id, all);
+            log("hook.dex_deleted");
+            return GuestBridgeUi.value(res);
+        } catch (IllegalArgumentException e) {
+            return GuestBridgeUi.error("invalid_hook: " + e.getMessage());
+        }
+    }
+
+    private Bundle clearHooks() throws Exception {
+        JSONObject res = top.niunaijun.blackbox.bridge.hooks.BridgeHookStore.clearAll(this);
+        log("hook.cleared");
+        return GuestBridgeUi.value(res);
     }
 
     private void log(String type) {
