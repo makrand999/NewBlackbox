@@ -68,6 +68,7 @@ bool shouldSkipModule(const char *name) {
     const char *base = slash ? slash + 1 : name;
     return strcmp(base, "libc.so") == 0
             || strcmp(base, "libdl.so") == 0
+            || strcmp(base, "libsigchain.so") == 0
             || strcmp(base, "libblackbox.so") == 0
             || strcmp(base, "linker") == 0
             || strcmp(base, "linker64") == 0;
@@ -152,6 +153,33 @@ size_t patchGotSlot(const struct dl_phdr_info *info, uintptr_t *slot, void *repl
     return 1;
 }
 
+size_t patchRelocEntry(
+        const struct dl_phdr_info *info,
+        ElfW(Addr) rOffset,
+        ElfW(Xword) rInfo,
+        const ElfW(Sym) *symtab,
+        const char *strtab,
+        size_t pageSize) {
+    auto rType = ELF_R_TYPE_FN(rInfo);
+    if (!IS_GOT_RELOC_TYPE(rType)) {
+        return 0;
+    }
+    auto symIdx = ELF_R_SYM_FN(rInfo);
+    if (symIdx == 0) {
+        return 0;
+    }
+    const char *symName = strtab + symtab[symIdx].st_name;
+    if (!symName || symName[0] == '\0') {
+        return 0;
+    }
+    auto it = g_symbol_replacements.find(symName);
+    if (it == g_symbol_replacements.end()) {
+        return 0;
+    }
+    auto *slot = reinterpret_cast<uintptr_t *>(info->dlpi_addr + rOffset);
+    return patchGotSlot(info, slot, it->second, pageSize);
+}
+
 template <typename RelocT>
 size_t scanRelocArray(
         const struct dl_phdr_info *info,
@@ -166,25 +194,133 @@ size_t scanRelocArray(
     size_t patched = 0;
     size_t count = byteSize / sizeof(RelocT);
     for (size_t i = 0; i < count; ++i) {
-        ElfW(Xword) rInfo = relocs[i].r_info;
-        auto rType = ELF_R_TYPE_FN(rInfo);
-        if (!IS_GOT_RELOC_TYPE(rType)) {
-            continue;
+        patched += patchRelocEntry(info, relocs[i].r_offset, relocs[i].r_info, symtab, strtab, pageSize);
+    }
+    return patched;
+}
+
+bool readSleb128(const uint8_t *&cursor, const uint8_t *end, int64_t &outVal) {
+    uint64_t result = 0;
+    unsigned shift = 0;
+    uint8_t byte = 0;
+    do {
+        if (cursor >= end || shift >= 64) {
+            return false;
         }
-        auto symIdx = ELF_R_SYM_FN(rInfo);
-        if (symIdx == 0) {
-            continue;
+        byte = *cursor++;
+        result |= static_cast<uint64_t>(byte & 0x7FU) << shift;
+        shift += 7;
+    } while ((byte & 0x80U) != 0);
+
+    if (shift < 64 && (byte & 0x40U) != 0) {
+        result |= (~0ULL) << shift;
+    }
+    outVal = static_cast<int64_t>(result);
+    return true;
+}
+
+// Decode Android packed relocations (APS2) used by DT_ANDROID_REL / DT_ANDROID_RELA.
+size_t scanAndroidPackedRelocs(
+        const struct dl_phdr_info *info,
+        const uint8_t *data,
+        size_t byteSize,
+        const ElfW(Sym) *symtab,
+        const char *strtab,
+        size_t pageSize) {
+    if (!data || byteSize < 4 || !symtab || !strtab) {
+        return 0;
+    }
+    if (memcmp(data, "APS2", 4) != 0) {
+        return 0;
+    }
+    const uint8_t *cursor = data + 4;
+    const uint8_t *end = data + byteSize;
+
+    int64_t remaining = 0;
+    int64_t offsetSigned = 0;
+    if (!readSleb128(cursor, end, remaining) || !readSleb128(cursor, end, offsetSigned) || remaining < 0) {
+        return 0;
+    }
+
+    constexpr int64_t kGroupedByInfo = 1 << 0;
+    constexpr int64_t kGroupedByOffsetDelta = 1 << 1;
+    constexpr int64_t kGroupedByAddend = 1 << 2;
+    constexpr int64_t kHasAddend = 1 << 3;
+
+    uint64_t rOffset = static_cast<uint64_t>(offsetSigned);
+    uint64_t rInfo = 0;
+    int64_t rAddend = 0;
+    size_t patched = 0;
+
+    while (remaining > 0) {
+        int64_t groupSize = 0;
+        int64_t groupFlags = 0;
+        if (!readSleb128(cursor, end, groupSize) || !readSleb128(cursor, end, groupFlags)) {
+            break;
         }
-        const char *symName = strtab + symtab[symIdx].st_name;
-        if (!symName || symName[0] == '\0') {
-            continue;
+        if (groupSize <= 0 || groupSize > remaining) {
+            break;
         }
-        auto it = g_symbol_replacements.find(symName);
-        if (it == g_symbol_replacements.end()) {
-            continue;
+
+        int64_t groupOffsetDelta = 0;
+        if (groupFlags & kGroupedByOffsetDelta) {
+            if (!readSleb128(cursor, end, groupOffsetDelta)) {
+                break;
+            }
         }
-        auto *slot = reinterpret_cast<uintptr_t *>(info->dlpi_addr + relocs[i].r_offset);
-        patched += patchGotSlot(info, slot, it->second, pageSize);
+        if (groupFlags & kGroupedByInfo) {
+            int64_t infoVal = 0;
+            if (!readSleb128(cursor, end, infoVal)) {
+                break;
+            }
+            rInfo = static_cast<uint64_t>(infoVal);
+        }
+        int64_t groupAddendDelta = 0;
+        if ((groupFlags & kHasAddend) && (groupFlags & kGroupedByAddend)) {
+            if (!readSleb128(cursor, end, groupAddendDelta)) {
+                break;
+            }
+            rAddend += groupAddendDelta;
+        } else if (!(groupFlags & kHasAddend)) {
+            rAddend = 0;
+        }
+
+        for (int64_t i = 0; i < groupSize; ++i) {
+            int64_t offsetDelta = groupOffsetDelta;
+            if (!(groupFlags & kGroupedByOffsetDelta)) {
+                if (!readSleb128(cursor, end, offsetDelta)) {
+                    return patched;
+                }
+            }
+            rOffset += static_cast<uint64_t>(offsetDelta);
+
+            if (!(groupFlags & kGroupedByInfo)) {
+                int64_t infoVal = 0;
+                if (!readSleb128(cursor, end, infoVal)) {
+                    return patched;
+                }
+                rInfo = static_cast<uint64_t>(infoVal);
+            }
+            if ((groupFlags & kHasAddend) && !(groupFlags & kGroupedByAddend)) {
+                int64_t addendDelta = 0;
+                if (!readSleb128(cursor, end, addendDelta)) {
+                    return patched;
+                }
+                rAddend += addendDelta;
+            }
+
+            if (rAddend == 0) {
+                patched += patchRelocEntry(
+                        info,
+                        static_cast<ElfW(Addr)>(rOffset),
+                        static_cast<ElfW(Xword)>(rInfo),
+                        symtab,
+                        strtab,
+                        pageSize);
+            }
+        }
+
+        remaining -= groupSize;
     }
     return patched;
 }
@@ -219,6 +355,10 @@ int iterateModuleCallback(struct dl_phdr_info *info, size_t size, void *data) {
     size_t relasz = 0;
     uintptr_t rel = 0;
     size_t relsz = 0;
+    uintptr_t androidRela = 0;
+    size_t androidRelasz = 0;
+    uintptr_t androidRel = 0;
+    size_t androidRelsz = 0;
 
     for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; ++d) {
         switch (d->d_tag) {
@@ -249,6 +389,26 @@ int iterateModuleCallback(struct dl_phdr_info *info, size_t size, void *data) {
             case DT_RELSZ:
                 relsz = static_cast<size_t>(d->d_un.d_val);
                 break;
+#ifdef DT_ANDROID_RELA
+            case DT_ANDROID_RELA:
+                androidRela = resolveDynPtr(info->dlpi_addr, d->d_un.d_ptr);
+                break;
+#endif
+#ifdef DT_ANDROID_RELASZ
+            case DT_ANDROID_RELASZ:
+                androidRelasz = static_cast<size_t>(d->d_un.d_val);
+                break;
+#endif
+#ifdef DT_ANDROID_REL
+            case DT_ANDROID_REL:
+                androidRel = resolveDynPtr(info->dlpi_addr, d->d_un.d_ptr);
+                break;
+#endif
+#ifdef DT_ANDROID_RELSZ
+            case DT_ANDROID_RELSZ:
+                androidRelsz = static_cast<size_t>(d->d_un.d_val);
+                break;
+#endif
             default:
                 break;
         }
@@ -278,6 +438,14 @@ int iterateModuleCallback(struct dl_phdr_info *info, size_t size, void *data) {
     if (rel && relsz > 0) {
         modPatched += scanRelocArray(
                 info, reinterpret_cast<const ElfW(Rel) *>(rel), relsz, symtab, strtab, pageSize);
+    }
+    if (androidRela && androidRelasz > 0) {
+        modPatched += scanAndroidPackedRelocs(
+                info, reinterpret_cast<const uint8_t *>(androidRela), androidRelasz, symtab, strtab, pageSize);
+    }
+    if (androidRel && androidRelsz > 0) {
+        modPatched += scanAndroidPackedRelocs(
+                info, reinterpret_cast<const uint8_t *>(androidRel), androidRelsz, symtab, strtab, pageSize);
     }
     if (modPatched > 0) {
         ALOGD("PltHook: patched %zu slots in %s", modPatched, info->dlpi_name ? info->dlpi_name : "<null>");

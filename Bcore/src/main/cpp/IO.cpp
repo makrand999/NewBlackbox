@@ -843,6 +843,18 @@ bool processFilteredLine(
             }
             return writeLineWithNewline(outFd, uidLine, pos);
         }
+        if (lineLen >= 10 && memcmp(line, "TracerPid:", 10) == 0) {
+            return writeLineWithNewline(outFd, "TracerPid:\t0", 12);
+        }
+        if (lineLen >= 11 && memcmp(line, "NoNewPrivs:", 11) == 0) {
+            return writeLineWithNewline(outFd, "NoNewPrivs:\t0", 13);
+        }
+        if (lineLen >= 8 && memcmp(line, "Seccomp:", 8) == 0) {
+            return writeLineWithNewline(outFd, "Seccomp:\t0", 10);
+        }
+        if (lineLen >= 16 && memcmp(line, "Seccomp_filters:", 16) == 0) {
+            return writeLineWithNewline(outFd, "Seccomp_filters:\t0", 18);
+        }
         if (st.guestPkgLen > 0 && st.hostPkgLen > 0 && lineLen >= 5 && memcmp(line, "Name:", 5) == 0) {
             if (commRevealsHostSafe(line + 5, lineLen - 5, st)) {
                 const char *guestComm = nullptr;

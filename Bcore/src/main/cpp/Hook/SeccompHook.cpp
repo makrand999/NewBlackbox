@@ -384,10 +384,9 @@ SeccompAtStatus prepareAtPath(
     return SeccompAtStatus::kOk;
 }
 
-long handleSimplePathAt(long nr, long a0, long a1, long a2, long a3, long a4, long a5, bool checkBlock) {
-    char localPath[PATH_MAX];
-    char resolvedBuf[PATH_MAX];
-    char scratch[PATH_MAX];
+long handleSimplePathAt(
+        long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+        bool checkBlock, char (&localPath)[PATH_MAX], char (&resolvedBuf)[PATH_MAX], char (&scratch)[PATH_MAX]) {
     long effPtr = a1;
     const char *checkPath = nullptr;
     int blockedErr = 0;
@@ -404,6 +403,7 @@ long handleSimplePathAt(long nr, long a0, long a1, long a2, long a3, long a4, lo
     return RawSyscall::syscall6(nr, a0, effPtr, a2, a3, a4, a5);
 }
 
+__attribute__((noinline))
 long handleTrappedSyscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
     char localPath[PATH_MAX];
     char resolvedBuf[PATH_MAX];
@@ -421,7 +421,7 @@ long handleTrappedSyscall(long nr, long a0, long a1, long a2, long a3, long a4, 
 #ifdef __NR_faccessat2
         case __NR_faccessat2:
 #endif
-            return handleSimplePathAt(nr, a0, a1, a2, a3, a4, a5, true);
+            return handleSimplePathAt(nr, a0, a1, a2, a3, a4, a5, true, localPath, resolvedBuf, scratch);
 
 #if defined(__NR_newfstatat)
         case __NR_newfstatat:
@@ -519,7 +519,7 @@ long handleTrappedSyscall(long nr, long a0, long a1, long a2, long a3, long a4, 
         }
         case __NR_mkdirat:
         case __NR_unlinkat:
-            return handleSimplePathAt(nr, a0, a1, a2, a3, a4, a5, false);
+            return handleSimplePathAt(nr, a0, a1, a2, a3, a4, a5, false, localPath, resolvedBuf, scratch);
 
         case __NR_renameat:
 #ifdef __NR_renameat2
@@ -845,10 +845,14 @@ std::vector<sock_filter> buildSeccompFilter(const std::vector<ExecRange> &truste
 } // namespace
 
 void SeccompHook::registerPltHooks() {
-    PltHook::registerHook("libc.so", "sigaction", reinterpret_cast<void *>(new_sigaction),
-                          reinterpret_cast<void **>(&orig_sigaction));
-    PltHook::registerHook("libc.so", "sigaction64", reinterpret_cast<void *>(new_sigaction64),
-                          reinterpret_cast<void **>(&orig_sigaction64));
+    // Chain through libsigchain.so first so ART's FaultManager (JIT null checks) is preserved.
+    auto regSig = [](const char *sym, void *rep, auto *origPtr) {
+        if (!PltHook::registerHook("libsigchain.so", sym, rep, reinterpret_cast<void **>(origPtr))) {
+            PltHook::registerHook("libc.so", sym, rep, reinterpret_cast<void **>(origPtr));
+        }
+    };
+    regSig("sigaction", reinterpret_cast<void *>(new_sigaction), &orig_sigaction);
+    regSig("sigaction64", reinterpret_cast<void *>(new_sigaction64), &orig_sigaction64);
 }
 
 bool SeccompHook::init() {

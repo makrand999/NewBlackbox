@@ -30,6 +30,8 @@ bool isBlackBoxClassName(const char *name) {
     }
     return startsWith(name, "top/niunaijun/blackbox/")
             || startsWith(name, "top.niunaijun.blackbox.")
+            || startsWith(name, "top/niunaijun/blackreflection/")
+            || startsWith(name, "top.niunaijun.blackreflection.")
             || startsWith(name, "top/niunaijun/jnihook/")
             || startsWith(name, "top.niunaijun.jnihook.")
             || startsWith(name, "black/android/")
@@ -37,7 +39,11 @@ bool isBlackBoxClassName(const char *name) {
             || startsWith(name, "black/libcore/")
             || startsWith(name, "black.libcore.")
             || startsWith(name, "black/dalvik/")
-            || startsWith(name, "black.dalvik.");
+            || startsWith(name, "black.dalvik.")
+            || startsWith(name, "black/com/")
+            || startsWith(name, "black.com.")
+            || startsWith(name, "black/java/")
+            || startsWith(name, "black.java.");
 }
 
 bool shouldHideClassForCaller(JNIEnv *env, jstring name) {

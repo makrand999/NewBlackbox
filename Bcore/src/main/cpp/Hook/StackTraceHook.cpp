@@ -24,6 +24,7 @@ bool startsWith(const char *str, const char *prefix) {
 
 bool isBlackBoxFrame(const char *clsName) {
     return startsWith(clsName, "top.niunaijun.blackbox.")
+            || startsWith(clsName, "top.niunaijun.blackreflection.")
             || startsWith(clsName, "top.niunaijun.jnihook.")
             || startsWith(clsName, "black.android.")
             || startsWith(clsName, "black.libcore.")
@@ -49,9 +50,12 @@ bool isBootstrapLoaderFrame(const char *clsName) {
     return strcmp(clsName, "java.lang.Class") == 0
             || strcmp(clsName, "java.lang.VMClassLoader") == 0
             || strcmp(clsName, "java.lang.ClassLoader") == 0
+            || strcmp(clsName, "java.lang.BootClassLoader") == 0
             || strcmp(clsName, "java.lang.Thread") == 0
             || startsWith(clsName, "dalvik.system.")
             || startsWith(clsName, "java.lang.reflect.")
+            || startsWith(clsName, "java.lang.invoke.")
+            || startsWith(clsName, "libcore.reflect.")
             || startsWith(clsName, "sun.reflect.")
             || startsWith(clsName, "jdk.internal.");
 }
@@ -215,7 +219,7 @@ bool StackTraceHook::isCallerBlackBox(JNIEnv *env) {
     }
 
     jsize len = env->GetArrayLength(arr);
-    jsize limit = len < 16 ? len : 16;
+    jsize limit = len < 32 ? len : 32;
     bool result = false;
     for (jsize i = 0; i < limit; ++i) {
         jobject elem = env->GetObjectArrayElement(arr, i);
