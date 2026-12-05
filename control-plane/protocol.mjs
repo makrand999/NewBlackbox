@@ -11,6 +11,8 @@ export const errorCodes = {
   stale_window: -32003, stale_revision: -32003, guest_exited: -32004,
   guest_hung: -32004, unsupported: -32005, deadline_exceeded: -32006,
   outcome_unknown: -32006, artifact_rejected: -32007, operation_conflict: -32008,
+  launch_dispatch_failed: -32005, launch_window_timeout: -32006, environment_rejected: -32005,
+  invalid_test_hook: -32005, test_hook_target_changed: -32008,
   virtual_app_not_found: -32012, invalid_guest_file_request: -32013, guest_file_unavailable: -32014,
   reset_incomplete: -32009, memory_range_invalid: -32010, memory_region_not_found: -32011,
   element_not_found: -32015, snapshot_not_found: -32016, step_failed: -32017,
@@ -176,7 +178,7 @@ function validExtras(extras) {
 function validLaunch(args) {
   if (noArgs(args)) return true;
   if (!only(args, 'component', 'action', 'data_uri', 'mime_type', 'categories',
-    'extras', 'clear_task', 'wait_for_window')) return false;
+    'extras', 'clear_task', 'wait_for_window', 'environment_rejection_text')) return false;
   return (args.component === undefined || boundedStr(args.component, 256)) &&
     (args.action === undefined || boundedStr(args.action, 256)) &&
     (args.data_uri === undefined || boundedStr(args.data_uri, 2048)) &&
@@ -185,6 +187,8 @@ function validLaunch(args) {
       args.categories.length <= 8 && args.categories.every(c => boundedStr(c, 128)))) &&
     (args.extras === undefined || validExtras(args.extras)) &&
     (args.clear_task === undefined || typeof args.clear_task === 'boolean') &&
+    (args.environment_rejection_text === undefined ||
+      (boundedStr(args.environment_rejection_text, 512) && args.environment_rejection_text.trim().length > 0)) &&
     (args.wait_for_window === undefined || typeof args.wait_for_window === 'boolean');
 }
 
@@ -416,6 +420,16 @@ const validators = {
     memoryRegion(args) && offset(args) && isInteger(args.length, 1, maxRegionBytes - args.offset),
   memory_write: validMemoryWrite,
   configure_plugins: validPlugins,
+  list_test_hooks: noArgs,
+  set_test_hook: args => only(args, 'scope', 'hook', 'enabled', 'location') &&
+    isId(args.scope) && typeof args.enabled === 'boolean' &&
+    ((args.hook === 'offline' && args.location === undefined) ||
+     (args.hook === 'mock_location' && (args.location === undefined ||
+       (isObject(args.location) && only(args.location, 'latitude', 'longitude') &&
+        Number.isFinite(args.location.latitude) && Math.abs(args.location.latitude) <= 90 &&
+        Number.isFinite(args.location.longitude) && Math.abs(args.location.longitude) <= 180)))),
+  restart_test_guest: args => only(args, 'scope') && isId(args.scope),
+  stop_test_guest: args => only(args, 'scope') && isId(args.scope),
   list_hooks: args => only(args, 'package_name') &&
     (args.package_name === undefined || boundedStr(args.package_name, 160)),
   get_hook_status: noArgs,
@@ -437,6 +451,127 @@ const validators = {
   delete_hook_dex: args => only(args, 'id', 'all') &&
     ((args.all === true && args.id === undefined) || (args.all === undefined && isId(args.id))),
   clear_hooks: noArgs,
+  list_scripts: args => only(args, 'package_name', 'user_id') &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    (args.user_id === undefined || isInteger(args.user_id, 0, 19999)),
+  get_script: args => only(args, 'id') && isId(args.id),
+  upsert_script: args => only(args, 'id', 'name', 'description', 'author', 'version', 'package_name',
+    'enabled', 'tags', 'settings_schema', 'settings', 'ui_rules', 'behavior_rules',
+    'script_js', 'dex_entry_class', 'dex_base64') &&
+    isId(args.id) &&
+    (args.name === undefined || boundedStr(args.name, 100)) &&
+    (args.description === undefined || typeof args.description === 'string') &&
+    (args.author === undefined || boundedStr(args.author, 64)) &&
+    (args.version === undefined || boundedStr(args.version, 32)) &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    (args.enabled === undefined || typeof args.enabled === 'boolean') &&
+    (args.tags === undefined || Array.isArray(args.tags)) &&
+    (args.settings_schema === undefined || Array.isArray(args.settings_schema)) &&
+    (args.settings === undefined || isObject(args.settings)) &&
+    (args.ui_rules === undefined || Array.isArray(args.ui_rules)) &&
+    (args.behavior_rules === undefined || Array.isArray(args.behavior_rules)) &&
+    (args.script_js === undefined || (typeof args.script_js === 'string' && args.script_js.length <= 65536)) &&
+    (args.dex_entry_class === undefined || boundedStr(args.dex_entry_class, 256)) &&
+    (args.dex_base64 === undefined || (typeof args.dex_base64 === 'string' && args.dex_base64.length <= 262144)),
+  set_script_enabled: args => only(args, 'id', 'enabled') && isId(args.id) && typeof args.enabled === 'boolean',
+  update_script_settings: args => only(args, 'id', 'settings') && isId(args.id) && isObject(args.settings),
+  delete_script: args => only(args, 'id', 'all') &&
+    ((args.all === true && args.id === undefined) || (args.all === undefined && isId(args.id))),
+  export_script: args => only(args, 'id') && isId(args.id),
+  import_script: args => isObject(args),
+  get_script_status: args => only(args, 'package_name', 'user_id') &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    (args.user_id === undefined || isInteger(args.user_id, 0, 19999)),
+  reload_scripts: args => only(args, 'package_name') &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)),
+  inspect_guest_ui: args => only(args, 'include_invisible', 'text_contains', 'id_contains', 'class_contains', 'max_nodes') &&
+    (args.include_invisible === undefined || typeof args.include_invisible === 'boolean') &&
+    (args.text_contains === undefined || typeof args.text_contains === 'string') &&
+    (args.id_contains === undefined || typeof args.id_contains === 'string') &&
+    (args.class_contains === undefined || typeof args.class_contains === 'string') &&
+    (args.max_nodes === undefined || isInteger(args.max_nodes, 1, 800)),
+  inspect_guest_classes: args => only(args, 'class_name', 'query', 'limit') &&
+    (args.class_name === undefined || boundedStr(args.class_name, 256)) &&
+    (args.query === undefined || typeof args.query === 'string') &&
+    (args.limit === undefined || isInteger(args.limit, 1, 300)),
+  inspect_guest_libs: args => only(args, 'filter', 'library', 'symbol_filter', 'limit') &&
+    (args.filter === undefined || typeof args.filter === 'string') &&
+    (args.library === undefined || boundedStr(args.library, 160)) &&
+    (args.symbol_filter === undefined || typeof args.symbol_filter === 'string') &&
+    (args.limit === undefined || isInteger(args.limit, 1, 300)),
+  inspect_guest_prefs: args => only(args, 'prefs_name') &&
+    (args.prefs_name === undefined || boundedStr(args.prefs_name, 160)),
+  inspect_guest_instances: args => only(args, 'class_name', 'include_subclasses', 'max_instances',
+    'set_field', 'set_value', 'invoke_method', 'instance_index') &&
+    boundedStr(args.class_name, 256) &&
+    (args.include_subclasses === undefined || typeof args.include_subclasses === 'boolean') &&
+    (args.max_instances === undefined || isInteger(args.max_instances, 1, 50)) &&
+    (args.set_field === undefined || boundedStr(args.set_field, 128)) &&
+    (args.invoke_method === undefined || boundedStr(args.invoke_method, 128)) &&
+    (args.instance_index === undefined || isInteger(args.instance_index, -1, 50)),
+  invoke_guest_method: args => only(args, 'class_name', 'method_name', 'args', 'field_name', 'set_value') &&
+    boundedStr(args.class_name, 256) &&
+    (args.method_name === undefined || boundedStr(args.method_name, 128)) &&
+    (args.args === undefined || Array.isArray(args.args)) &&
+    (args.field_name === undefined || boundedStr(args.field_name, 128)),
+  inspect_guest_databases: args => only(args, 'db_name', 'sql', 'limit') &&
+    (args.db_name === undefined || boundedStr(args.db_name, 160)) &&
+    (args.sql === undefined || typeof args.sql === 'string') &&
+    (args.limit === undefined || isInteger(args.limit, 1, 200)),
+  memory_maps: args => only(args, 'filter') && (args.filter === undefined || typeof args.filter === 'string'),
+  memory_scan: args => only(args, 'filter', 'query', 'mode', 'previous_addresses', 'limit') &&
+    typeof args.query === 'string' && args.query.length >= 1 && args.query.length <= 512 &&
+    (args.filter === undefined || typeof args.filter === 'string') &&
+    (args.mode === undefined || ['aob', 'utf8', 'i32', 'i64', 'f32', 'f64'].includes(args.mode)) &&
+    (args.previous_addresses === undefined || Array.isArray(args.previous_addresses)) &&
+    (args.limit === undefined || isInteger(args.limit, 1, 250)),
+  memory_read_bytes: args => only(args, 'address', 'size') &&
+    typeof args.address === 'string' && args.address.length >= 1 && args.address.length <= 32 &&
+    (args.size === undefined || isInteger(args.size, 1, 4096)),
+  memory_write_bytes: args => only(args, 'address', 'hex', 'code_patch') &&
+    typeof args.address === 'string' && args.address.length >= 1 && args.address.length <= 32 &&
+    typeof args.hex === 'string' && /^[0-9a-fA-F\s]{2,2048}$/.test(args.hex) &&
+    (args.code_patch === undefined || typeof args.code_patch === 'boolean'),
+  memory_pointer_chain: args => only(args, 'library', 'offsets', 'size') &&
+    (args.library === undefined || typeof args.library === 'string') &&
+    Array.isArray(args.offsets) && args.offsets.length >= 1 && args.offsets.length <= 16 &&
+    (args.size === undefined || isInteger(args.size, 0, 4096)),
+  memory_freeze: args => only(args, 'action', 'id', 'library', 'address', 'offsets', 'value_type', 'value') &&
+    (args.action === undefined || ['set', 'remove', 'unfreeze', 'list', 'clear'].includes(args.action)) &&
+    (args.id === undefined || isId(args.id)) &&
+    (args.library === undefined || typeof args.library === 'string') &&
+    (args.address === undefined || typeof args.address === 'string') &&
+    (args.offsets === undefined || Array.isArray(args.offsets)) &&
+    (args.value_type === undefined || ['i32', 'i64', 'f32', 'f64', 'hex'].includes(args.value_type)),
+  native_patch: args => only(args, 'id', 'library', 'offset', 'hex', 'revert') &&
+    (args.id === undefined || isId(args.id)) &&
+    (args.library === undefined || boundedStr(args.library, 160)) &&
+    (args.offset === undefined || typeof args.offset === 'number' || typeof args.offset === 'string') &&
+    (args.hex === undefined || /^[0-9a-fA-F\s]{2,512}$/.test(args.hex)) &&
+    (args.revert === undefined || typeof args.revert === 'boolean'),
+  get_native_trace: args => only(args, 'limit', 'clear') &&
+    (args.limit === undefined || isInteger(args.limit, 1, 200)) &&
+    (args.clear === undefined || typeof args.clear === 'boolean'),
+  get_ssl_logs: args => only(args, 'limit', 'clear') &&
+    (args.limit === undefined || isInteger(args.limit, 1, 200)) &&
+    (args.clear === undefined || typeof args.clear === 'boolean'),
+  trace_start: args => only(args, 'library', 'symbol_filter', 'max_hooks', 'backtrace', 'services', 'ssl_tap', 'ssl_unpin', 'clear') &&
+    (args.library === undefined || boundedStr(args.library, 160)) &&
+    (args.symbol_filter === undefined || typeof args.symbol_filter === 'string') &&
+    (args.max_hooks === undefined || isInteger(args.max_hooks, 1, 24)) &&
+    (args.backtrace === undefined || typeof args.backtrace === 'boolean') &&
+    (args.services === undefined || Array.isArray(args.services)) &&
+    (args.ssl_tap === undefined || typeof args.ssl_tap === 'boolean') &&
+    (args.ssl_unpin === undefined || typeof args.ssl_unpin === 'boolean') &&
+    (args.clear === undefined || typeof args.clear === 'boolean'),
+  trace_stop: noArgs,
+  trace_read: args => only(args, 'limit', 'clear') &&
+    (args.limit === undefined || isInteger(args.limit, 1, 200)) &&
+    (args.clear === undefined || typeof args.clear === 'boolean'),
+  eval_script: args => only(args, 'script_js', 'settings', 'allow_hooks') &&
+    typeof args.script_js === 'string' && args.script_js.length >= 1 && args.script_js.length <= 65536 &&
+    (args.settings === undefined || isObject(args.settings)) &&
+    (args.allow_hooks === undefined || typeof args.allow_hooks === 'boolean'),
   gms_status: args => only(args, 'user_id') &&
     (args.user_id === undefined || isInteger(args.user_id, 0, 19999)),
   uninstall_gms: args => only(args, 'user_id', 'package_name') &&
@@ -450,7 +585,12 @@ export const isMutation = command =>
     'get_guest_launch_trace', 'list_guest_files', 'read_guest_file', 'get_guest_meminfo',
     'list_guest_proc', 'read_guest_proc', 'list_installed_apps',
     'list_host_apps', 'list_snapshots', 'memory_list', 'memory_dump', 'memory_read',
-    'list_hooks', 'get_hook_status', 'gms_status'].includes(command);
+    'list_hooks', 'get_hook_status', 'gms_status', 'list_test_hooks',
+    'list_scripts', 'get_script', 'export_script', 'get_script_status',
+    'inspect_guest_ui', 'inspect_guest_classes', 'inspect_guest_libs', 'inspect_guest_prefs',
+    'inspect_guest_instances', 'inspect_guest_databases',
+    'memory_maps', 'memory_scan', 'memory_read_bytes', 'memory_pointer_chain',
+    'get_native_trace', 'get_ssl_logs', 'trace_read'].includes(command);
 
 export function validateCommand(body) {
   requireValid(isObject(body) && typeof body.command === 'string' &&

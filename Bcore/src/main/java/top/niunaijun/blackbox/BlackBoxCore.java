@@ -59,6 +59,7 @@ import top.niunaijun.blackbox.utils.FileUtils;
 import top.niunaijun.blackbox.utils.ShellUtils;
 import top.niunaijun.blackbox.utils.Slog;
 import top.niunaijun.blackbox.utils.SimpleCrashFix;
+import top.niunaijun.blackbox.utils.compat.ActivityManagerCompat;
 import top.niunaijun.blackbox.utils.compat.BuildCompat;
 import top.niunaijun.blackbox.utils.compat.BundleCompat;
 
@@ -1027,12 +1028,11 @@ public class BlackBoxCore extends ClientConfiguration {
         return BRActivityThread.get().currentActivityThread();
     }
 
-    public void startActivity(Intent intent, int userId) {
+    public boolean startActivity(Intent intent, int userId) {
         if (mClientConfiguration.isEnableLauncherActivity()) {
-            LauncherActivity.launch(intent, userId);
-        } else {
-            getBActivityManager().startActivity(intent, userId);
+            return LauncherActivity.launch(intent, userId);
         }
+        return ActivityManagerCompat.isStartResultSuccessful(getBActivityManager().startActivity(intent, userId));
     }
 
     public static BJobManager getBJobManager() {
@@ -1103,6 +1103,7 @@ public class BlackBoxCore extends ClientConfiguration {
         return StoragePermissionHelper.REQUEST_CODE_MANAGE_STORAGE;
     }
 
+    /** Returns whether the launch request was dispatched. The launcher may start the guest asynchronously. */
     public boolean launchApk(String packageName, int userId) {
         onBeforeMainLaunchApk(packageName, userId);
         
@@ -1127,8 +1128,7 @@ public class BlackBoxCore extends ClientConfiguration {
         if (launchIntentForPackage == null) {
             return false;
         }
-        startActivity(launchIntentForPackage, userId);
-        return true;
+        return startActivity(launchIntentForPackage, userId);
     }
     public boolean isInstalled(String packageName, int userId) {
         return getBPackageManager().isInstalled(packageName, userId);
@@ -1253,6 +1253,11 @@ public class BlackBoxCore extends ClientConfiguration {
     @Override
     public boolean isDisableFlagSecure() {
         return mClientConfiguration.isDisableFlagSecure();
+    }
+
+    @Override
+    public boolean isSfiAuditEnabled() {
+        return mClientConfiguration != null && mClientConfiguration.isSfiAuditEnabled();
     }
 
 

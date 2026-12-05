@@ -350,10 +350,10 @@ public class BActivityManagerService extends IBActivityManagerService.Stub imple
     }
 
     @Override
-    public void startActivity(Intent intent, int userId) {
+    public int startActivity(Intent intent, int userId) {
         UserSpace userSpace = getOrCreateSpaceLocked(userId);
         synchronized (userSpace.mStack) {
-            userSpace.mStack.startActivityLocked(userId, intent, null, null, null, -1, -1, null);
+            return userSpace.mStack.startActivityLocked(userId, intent, intent.getType(), null, null, -1, 0, null);
         }
     }
 
@@ -387,5 +387,34 @@ public class BActivityManagerService extends IBActivityManagerService.Stub imple
     @Override
     public void systemReady() {
         mBroadcastManager.startup();
+    }
+
+    @Override
+    public Bundle queryGuestSfiAudit(String packageName, int userId, String command) throws RemoteException {
+        List<ProcessRecord> procs = BProcessManagerService.get().getPackageProcessAsUser(packageName, userId);
+        ProcessRecord target = null;
+        if (procs != null) {
+            for (ProcessRecord proc : procs) {
+                if (proc != null && proc.bActivityThread != null) {
+                    if (packageName != null && packageName.equals(proc.processName)) {
+                        target = proc;
+                        break;
+                    }
+                    if (target == null) {
+                        target = proc;
+                    }
+                }
+            }
+        }
+        if (target == null || target.bActivityThread == null) {
+            Bundle err = new Bundle();
+            err.putString("error", "guest_not_running");
+            return err;
+        }
+        Bundle req = new Bundle();
+        req.putBinder("guest_token", target);
+        req.putString("command", command);
+        req.putLong("deadline", android.os.SystemClock.elapsedRealtime() + 5000L);
+        return target.bActivityThread.bridgeUi(req);
     }
 }

@@ -26,6 +26,7 @@ import top.niunaijun.blackboxa.view.apps.AppsFragment
 import top.niunaijun.blackboxa.view.base.LoadingActivity
 import top.niunaijun.blackboxa.view.fake.FakeManagerActivity
 import top.niunaijun.blackboxa.view.list.ListActivity
+import top.niunaijun.blackboxa.view.scripts.ScriptManagerActivity
 import top.niunaijun.blackboxa.view.setting.SettingActivity
 
 class MainActivity : LoadingActivity() {
@@ -381,6 +382,9 @@ class MainActivity : LoadingActivity() {
                                     Uri.parse("https://github.com/makrand999/NewBlackbox")
                             )
                     startActivity(intent)
+                }
+                R.id.main_scripts -> {
+                    ScriptManagerActivity.start(this)
                 }
                 R.id.main_setting -> {
                     SettingActivity.start(this)

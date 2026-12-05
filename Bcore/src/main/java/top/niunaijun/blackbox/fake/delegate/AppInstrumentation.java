@@ -116,6 +116,7 @@ public final class AppInstrumentation extends BaseInstrumentationDelegate implem
         ActivityInfo info = BRActivity.get(activity).mActivityInfo();
         ContextCompat.fix(activity);
         ActivityCompat.fix(activity);
+        top.niunaijun.blackbox.bridge.scripts.GuestScriptRuntime.onActivityPreCompat(activity);
         if (info.theme != 0) {
             activity.getTheme().applyStyle(info.theme, true);
         }

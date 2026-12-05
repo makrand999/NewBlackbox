@@ -262,6 +262,13 @@ public class StealthCheckActivity extends Activity {
                 t2.join(5000L);
                 report.put("concurrentProcOk", concurrentOk[0] && !t1.isAlive() && !t2.isAlive());
 
+                String tmpdir = System.getProperty("java.io.tmpdir", "");
+                report.put("javaIoTmpdir", tmpdir != null ? tmpdir : "");
+                String[] dotDotParent = new File("/data/user/0/" + getPackageName() + "/files/../../").list();
+                report.put("dotDotParentListed", dotDotParent != null && dotDotParent.length > 0);
+                boolean dotDotInside = new File("/data/user/0/" + getPackageName() + "/files/sub/../stealth_internal_renamed.txt").exists();
+                report.put("dotDotInsideWorks", dotDotInside);
+
                 report.put("statInternalSize", Os.stat(internalRenamed.getAbsolutePath()).st_size);
                 report.put("ok", true);
             } catch (Throwable t) {

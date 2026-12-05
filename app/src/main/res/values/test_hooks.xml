@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="test_hooks_title">Test hooks</string>
+    <string name="test_hooks_done">Done</string>
+    <string name="test_hooks_loading">Connecting to the test runner…</string>
+    <string name="test_hooks_disconnected">Waiting for the test runner to respond…</string>
+    <string name="test_hooks_empty">Install an APK in an active test lease to manage its hooks.</string>
+    <string name="test_hooks_app">%1$s · Test profile %2$d</string>
+    <string name="test_hook_next_launch">Enable on next launch</string>
+    <string name="test_hook_location_switch">Enable mock location on next launch</string>
+    <string name="test_hook_offline_switch">Enable offline mode on next launch</string>
+    <string name="test_hook_location">Mock location</string>
+    <string name="test_hook_location_empty">Set coordinates to simulate GPS for this test app.</string>
+    <string name="test_hook_coordinates">Saved coordinates · %1$s, %2$s</string>
+    <string name="test_hook_offline">Offline mode</string>
+    <string name="test_hook_offline_details">Simulate a lost connection for the test app.</string>
+    <string name="test_hook_edit_location">Edit coordinates</string>
+    <string name="test_hook_latitude">Latitude</string>
+    <string name="test_hook_longitude">Longitude</string>
+    <string name="test_hook_save_location">Save and enable</string>
+    <string name="test_hook_invalid_coordinates">Use a latitude from −90 to 90 and a longitude from −180 to 180.</string>
+    <string name="test_hook_running_off">Running now · Off</string>
+    <string name="test_hook_running_on">Running now · On</string>
+    <string name="test_hook_running_partial">Running now · On in %1$d of %2$d processes</string>
+    <string name="test_hook_starting">Running now · Waiting for startup</string>
+    <string name="test_hook_not_running">App stopped</string>
+    <string name="test_hooks_restart">Restart app now</string>
+    <string name="test_hooks_restart_pending">Restart the app to apply the saved changes.</string>
+    <string name="test_hooks_start">Launch app now</string>
+    <string name="test_hooks_stop">Stop app</string>
+    <string name="test_hooks_stopping">Stopping the app…</string>
+    <string name="test_hooks_stopped">App stopped. Your hook settings are saved for the next launch.</string>
+    <string name="test_hooks_stop_message">The app will stay closed until you or an agent launches it again.</string>
+    <string name="test_hooks_restart_message">Restarting closes the app and may interrupt the current test.</string>
+    <string name="test_hooks_saving">Saving…</string>
+    <string name="test_hooks_saved">Saved for the next launch.</string>
+    <string name="test_hooks_launching">Launching the app…</string>
+    <string name="test_hooks_started">App launched.</string>
+    <string name="test_hooks_error">The runner could not finish the request.</string>
+    <string name="test_hooks_changed">The selected test app changed. Try again with the current app.</string>
+</resources>

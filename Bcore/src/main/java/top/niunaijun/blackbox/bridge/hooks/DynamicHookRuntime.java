@@ -198,7 +198,7 @@ public final class DynamicHookRuntime {
         ((DynamicHookModule) instance).install(ctx);
     }
 
-    private static void applyRule(String id, String type, JSONObject cfg, String guestPkg) throws Throwable {
+    public static void applyRule(String id, String type, JSONObject cfg, String guestPkg) throws Throwable {
         switch (type) {
             case "bound_binder":
                 addBoundBinderInterceptor(new RuleBoundBinderInterceptor(id, cfg, guestPkg));

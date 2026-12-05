@@ -7,6 +7,7 @@
 #include "BoxCore.h"
 #include "IO.h"
 #include "Hook/PltHook.h"
+#include "Hook/ScriptNativeHook.h"
 
 HOOK_JNI(jstring, nativeLoad, JNIEnv *env, jobject obj, jstring name, jobject class_loader) {
     const char *nameC = env->GetStringUTFChars(name, JNI_FALSE);
@@ -14,6 +15,7 @@ HOOK_JNI(jstring, nativeLoad, JNIEnv *env, jobject obj, jstring name, jobject cl
     jstring result = orig_nativeLoad(env, obj, name, class_loader);
     if (result == nullptr) {
         PltHook::applyAll();
+        ScriptNativeHook::applyPending();
         IO::refreshHiddenRanges();
     }
     env->ReleaseStringUTFChars(name, nameC);
@@ -27,6 +29,7 @@ HOOK_JNI(jstring, nativeLoad2, JNIEnv *env, jobject obj, jstring name, jobject c
     jstring result = orig_nativeLoad2(env, obj, name, class_loader, caller);
     if (result == nullptr) {
         PltHook::applyAll();
+        ScriptNativeHook::applyPending();
         IO::refreshHiddenRanges();
     }
     env->ReleaseStringUTFChars(name, nameC);

@@ -21,5 +21,9 @@
             android:name="top.niunaijun.blackboxa.gms.StealthCheckActivity"
             android:exported="true"
             android:label="Stealth Check" />
+        <activity
+            android:name="top.niunaijun.blackboxa.gms.SfiAuditCheckActivity"
+            android:exported="true"
+            android:label="SFI Audit Check" />
     </application>
 </manifest>

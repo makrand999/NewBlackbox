@@ -253,7 +253,7 @@ final class AdbCommandExecutor {
                         + "  logcat [-d] [-t N] [filter] | dumpsys window | dumpsys meminfo [pkg|pid] [--json]\n"
                         + "  ps | pidof <pkg>\n"
                         + "  ls / rm / cat / mkdir (for /data/local/tmp, /sdcard, /guest/<scope>/..., /proc/...)\n"
-                        + "  blackbox status|arm|disarm|release|attach|launch|stop|ui|inspect|trace|threads|meminfo|proc|failure|notifications|netlogs|clone|snapshot|plugin|hook|gms|cmd\n"
+                        + "  blackbox status|arm|disarm|release|attach|launch|stop|ui|inspect|trace|threads|meminfo|proc|failure|notifications|netlogs|clone|snapshot|plugin|hook|script|gms|cmd\n"
         );
     }
 
@@ -1328,6 +1328,8 @@ final class AdbCommandExecutor {
             }
             case "hook":
                 return cmdBlackBoxHook(args.subList(1, args.size()), io);
+            case "script":
+                return cmdBlackBoxScript(args.subList(1, args.size()), io);
             case "gms":
                 return cmdBlackBoxGms(args.subList(1, args.size()), io);
             case "cmd": {
@@ -1517,6 +1519,239 @@ final class AdbCommandExecutor {
                 return 0;
             default:
                 io.stderr("unknown hook action: " + action + " (try 'blackbox hook help')\n");
+                return 1;
+        }
+    }
+
+    private int cmdBlackBoxScript(List<String> args, ShellIo io) throws Exception {
+        if (args.isEmpty() || "help".equals(args.get(0)) || "--help".equals(args.get(0))) {
+            io.stdout(
+                    "NewBlackbox runtime customization scripts (agent-first UI + internal behavior):\n"
+                            + "  blackbox script list [package_name]\n"
+                            + "  blackbox script get <id>\n"
+                            + "  blackbox script status [package_name]\n"
+                            + "  blackbox script push <json> | --file </data/local/tmp/script.bbscript.json> [--dex </data/local/tmp/mod.dex>]\n"
+                            + "  blackbox script enable <id> | disable <id>\n"
+                            + "  blackbox script settings <id> <json>\n"
+                            + "  blackbox script export <id>\n"
+                            + "  blackbox script delete <id|--all>\n"
+                            + "  blackbox script reload [package_name]\n"
+                            + "  blackbox script inspect-ui [json_args]\n"
+                            + "  blackbox script inspect-classes [json_args]\n"
+                            + "  blackbox script inspect-libs [json_args]\n"
+                            + "  blackbox script inspect-prefs [json_args]\n"
+                            + "  blackbox script inspect-instances <json_args>\n"
+                            + "  blackbox script invoke <json_args>\n"
+                            + "  blackbox script inspect-db [json_args]\n"
+                            + "  blackbox script maps [filter] | scan <json_args> | read <json_args> | write <json_args> | patch <json_args>\n"
+                            + "  blackbox script trace-start [json_args] | trace-read [json_args] | trace-stop\n"
+                            + "  blackbox script native-trace [json_args] | ssl-logs [json_args]\n"
+                            + "  blackbox script eval <script_js>\n"
+            );
+            return 0;
+        }
+        String action = args.get(0);
+        switch (action) {
+            case "list": {
+                JSONObject req = new JSONObject();
+                if (args.size() >= 2) req.put("package_name", args.get(1));
+                io.stdout(execJson("list_scripts", req, 10_000).toString(2) + "\n");
+                return 0;
+            }
+            case "get": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox script get <id>\n");
+                    return 1;
+                }
+                io.stdout(execJson("get_script", new JSONObject().put("id", args.get(1)), 10_000).toString(2) + "\n");
+                return 0;
+            }
+            case "status": {
+                JSONObject req = new JSONObject();
+                if (args.size() >= 2) req.put("package_name", args.get(1));
+                io.stdout(execJson("get_script_status", req, 10_000).toString(2) + "\n");
+                return 0;
+            }
+            case "push": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox script push <json> | --file <path> [--dex <path>]\n");
+                    return 1;
+                }
+                String rawJson = null;
+                File dexFile = null;
+                for (int i = 1; i < args.size(); i++) {
+                    String tok = args.get(i);
+                    if (("--file".equals(tok) || "-f".equals(tok)) && i + 1 < args.size()) {
+                        File f = resolveLocalPath(args.get(++i));
+                        if (f == null || !f.isFile()) {
+                            io.stderr("script file not found\n");
+                            return 1;
+                        }
+                        rawJson = readFileUtf8(f, 2 * 1024 * 1024);
+                    } else if ("--dex".equals(tok) && i + 1 < args.size()) {
+                        dexFile = resolveLocalPath(args.get(++i));
+                        if (dexFile == null || !dexFile.isFile()) {
+                            io.stderr("dex file not found\n");
+                            return 1;
+                        }
+                    } else if (rawJson == null) {
+                        rawJson = tok;
+                    }
+                }
+                if (rawJson == null) {
+                    io.stderr("missing script json\n");
+                    return 1;
+                }
+                JSONObject req = new JSONObject(rawJson);
+                if (dexFile != null) {
+                    try (ParcelFileDescriptor pfd = ParcelFileDescriptor.open(dexFile, ParcelFileDescriptor.MODE_READ_ONLY)) {
+                        io.stdout(unwrapResult(bridge.execute("upsert_script", req, pfd, null, 20_000)).toString(2) + "\n");
+                    }
+                } else {
+                    io.stdout(execJson("upsert_script", req, 20_000).toString(2) + "\n");
+                }
+                return 0;
+            }
+            case "enable":
+            case "disable": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox script " + action + " <id>\n");
+                    return 1;
+                }
+                io.stdout(execJson("set_script_enabled",
+                        new JSONObject().put("id", args.get(1)).put("enabled", "enable".equals(action)),
+                        15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "settings": {
+                if (args.size() < 3) {
+                    io.stderr("usage: blackbox script settings <id> <json>\n");
+                    return 1;
+                }
+                io.stdout(execJson("update_script_settings",
+                        new JSONObject().put("id", args.get(1)).put("settings", new JSONObject(args.get(2))),
+                        15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "export": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox script export <id>\n");
+                    return 1;
+                }
+                io.stdout(execJson("export_script", new JSONObject().put("id", args.get(1)), 10_000).toString(2) + "\n");
+                return 0;
+            }
+            case "delete": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox script delete <id|--all>\n");
+                    return 1;
+                }
+                JSONObject req = "--all".equals(args.get(1))
+                        ? new JSONObject().put("all", true)
+                        : new JSONObject().put("id", args.get(1));
+                io.stdout(execJson("delete_script", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "reload": {
+                JSONObject req = new JSONObject();
+                if (args.size() >= 2) req.put("package_name", args.get(1));
+                io.stdout(execJson("reload_scripts", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "inspect-ui": {
+                JSONObject req = args.size() >= 2 ? new JSONObject(args.get(1)) : new JSONObject();
+                io.stdout(execJson("inspect_guest_ui", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "inspect-classes": {
+                JSONObject req = args.size() >= 2 ? new JSONObject(args.get(1)) : new JSONObject();
+                io.stdout(execJson("inspect_guest_classes", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "inspect-libs": {
+                JSONObject req = args.size() >= 2 ? new JSONObject(args.get(1)) : new JSONObject();
+                io.stdout(execJson("inspect_guest_libs", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "inspect-prefs": {
+                JSONObject req = args.size() >= 2 ? new JSONObject(args.get(1)) : new JSONObject();
+                io.stdout(execJson("inspect_guest_prefs", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "inspect-instances": {
+                JSONObject req = args.size() >= 2 ? new JSONObject(args.get(1)) : new JSONObject();
+                io.stdout(execJson("inspect_guest_instances", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "invoke": {
+                JSONObject req = args.size() >= 2 ? new JSONObject(args.get(1)) : new JSONObject();
+                io.stdout(execJson("invoke_guest_method", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "inspect-db": {
+                JSONObject req = args.size() >= 2 ? new JSONObject(args.get(1)) : new JSONObject();
+                io.stdout(execJson("inspect_guest_databases", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "maps": {
+                JSONObject req = new JSONObject();
+                if (args.size() >= 2) req.put("filter", args.get(1));
+                io.stdout(execJson("memory_maps", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "scan": {
+                JSONObject req = args.size() >= 2 ? new JSONObject(args.get(1)) : new JSONObject();
+                io.stdout(execJson("memory_scan", req, 20_000).toString(2) + "\n");
+                return 0;
+            }
+            case "read": {
+                JSONObject req = args.size() >= 2 ? new JSONObject(args.get(1)) : new JSONObject();
+                io.stdout(execJson("memory_read_bytes", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "write": {
+                JSONObject req = args.size() >= 2 ? new JSONObject(args.get(1)) : new JSONObject();
+                io.stdout(execJson("memory_write_bytes", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "patch": {
+                JSONObject req = args.size() >= 2 ? new JSONObject(args.get(1)) : new JSONObject();
+                io.stdout(execJson("native_patch", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "trace-start": {
+                JSONObject req = args.size() >= 2 ? new JSONObject(args.get(1)) : new JSONObject();
+                io.stdout(execJson("trace_start", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "trace-read": {
+                JSONObject req = args.size() >= 2 ? new JSONObject(args.get(1)) : new JSONObject();
+                io.stdout(execJson("trace_read", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "trace-stop":
+                io.stdout(execJson("trace_stop", new JSONObject(), 15_000).toString(2) + "\n");
+                return 0;
+            case "native-trace": {
+                JSONObject req = args.size() >= 2 ? new JSONObject(args.get(1)) : new JSONObject();
+                io.stdout(execJson("get_native_trace", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "ssl-logs": {
+                JSONObject req = args.size() >= 2 ? new JSONObject(args.get(1)) : new JSONObject();
+                io.stdout(execJson("get_ssl_logs", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "eval": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox script eval <script_js>\n");
+                    return 1;
+                }
+                io.stdout(execJson("eval_script", new JSONObject().put("script_js", args.get(1)), 15_000).toString(2) + "\n");
+                return 0;
+            }
+            default:
+                io.stderr("unknown script action: " + action + " (try 'blackbox script help')\n");
                 return 1;
         }
     }

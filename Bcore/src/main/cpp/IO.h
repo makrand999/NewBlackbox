@@ -66,6 +66,8 @@ public:
 
     static bool isDirectHostProbe(const char *path);
 
+    static bool containsHostLeakMarker(const char *path);
+
     static bool shouldHideLinkerPath(const char *path);
 
     static bool rewriteLinkerPath(const char *path, std::string &out);
@@ -73,6 +75,13 @@ public:
     static bool rewriteLinkerPathSafe(const char *path, char *outBuf, size_t outCap);
 
     static bool overlapsHiddenRange(uintptr_t addr, size_t len);
+
+    struct HiddenRangeCopy {
+        uintptr_t start;
+        uintptr_t end;
+    };
+
+    static size_t copyHiddenRanges(HiddenRangeCopy *out, size_t maxCount);
 
     static int getHostUid();
 

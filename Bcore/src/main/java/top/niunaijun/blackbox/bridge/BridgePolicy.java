@@ -17,11 +17,20 @@ public final class BridgePolicy {
     public static final int FIRST_USER = 10000;
     public static final int LAST_USER = 19999;
     public static final int REQUEST = 1;
+    public static final String ACTION_TEST_HOOKS = "top.niunaijun.blackbox.bridge.TEST_HOOKS";
+    public static final String ACTION_RESTART_GUEST = "top.niunaijun.blackbox.bridge.RESTART_GUEST";
+    public static final String EXTRA_PACKAGE_NAME = "package_name";
+    public static final String EXTRA_USER_ID = "user_id";
 
     private BridgePolicy() {}
 
     public static boolean isTestUser(int userId) {
         return userId >= FIRST_USER && userId <= LAST_USER;
+    }
+
+    public static boolean isTestHookCommand(String command) {
+        return "list_test_hooks".equals(command) || "set_test_hook".equals(command)
+                || "stop_test_guest".equals(command) || "restart_test_guest".equals(command);
     }
 
     public static boolean canLaunchInBackground(Context context) {

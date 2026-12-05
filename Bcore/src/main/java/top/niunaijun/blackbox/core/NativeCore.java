@@ -22,6 +22,7 @@ import top.niunaijun.blackbox.utils.Slog;
 public class NativeCore {
     public static final String TAG = "NativeCore";
     private static final ThreadLocal<Boolean> useKernelBinderUid = new ThreadLocal<>();
+    private static volatile boolean sSfiAuditEnabled = false;
 
     static {
 
@@ -69,6 +70,140 @@ public class NativeCore {
     private static native int nativeGetKernelCallingUid();
 
     public static native void refreshPltHooks();
+
+    public static native void configureSfiAudit(boolean enabled, String tracePath);
+
+    private static native boolean nativeIsSfiAuditEnabled();
+
+    public static native void recordJavaAuditEvent(
+            String category,
+            String layer,
+            String target,
+            String action,
+            String detail);
+
+    public static native String dumpSfiAuditReport();
+
+    public static native void resetSfiAudit();
+
+    public static native long getSfiTripwireAddress();
+
+    public static native boolean registerScriptNativeHook(
+            String id,
+            String library,
+            String symbol,
+            long offset,
+            int action,
+            long returnValue);
+
+    public static native boolean registerScriptNativeHookEx(
+            String id,
+            String library,
+            String symbol,
+            long offset,
+            int action,
+            long returnValue,
+            boolean captureBacktrace,
+            int readStrMask);
+
+    public static native boolean registerScriptNativeDirectHook(
+            String id,
+            long address,
+            int action,
+            long returnValue,
+            boolean captureBacktrace,
+            int readStrMask);
+
+    public static native boolean registerScriptJniHook(
+            String id,
+            String className,
+            String methodName,
+            String signature,
+            boolean isStatic,
+            int action,
+            long returnValue,
+            boolean captureBacktrace);
+
+    public static native boolean registerScriptNativeProbe(
+            String id,
+            String library,
+            String symbol,
+            long offset,
+            boolean captureBacktrace,
+            int readStrMask);
+
+    public static native boolean patchGuestCode(String id, String library, long offset, String hexBytes);
+
+    public static native boolean revertGuestCodePatch(String id);
+
+    public static native void clearGuestCodePatches();
+
+    public static native void configureNativeSsl(boolean tap, boolean unpin);
+
+    public static native String getNativeSslTrace(int limit, boolean clear);
+
+    public static native String getNativeHookTrace(int limit, boolean clear);
+
+    public static native String getGuestMemoryMaps(String filter);
+
+    public static native String scanGuestMemory(
+            String filter,
+            String query,
+            String mode,
+            String prevAddrsCsv,
+            int limit);
+
+    public static native String readGuestMemory(long address, int size);
+
+    public static native boolean writeGuestMemory(long address, String hexBytes, boolean useCodePatch);
+
+    public static native String resolveGuestPointerChain(String library, String offsetsCsv, int readSize);
+
+    public static native boolean setGuestMemoryFreeze(
+            String id,
+            String library,
+            long address,
+            String offsetsCsv,
+            String valueType,
+            String value);
+
+    public static native boolean removeGuestMemoryFreeze(String id);
+
+    public static native void clearGuestMemoryFreezes();
+
+    public static native String listGuestMemoryFreezes();
+
+    public static native void clearScriptNativeHooks();
+
+    public static native String scriptNativeHookStatus();
+
+    public static native String listGuestLoadedLibraries(String filter);
+
+    public static native String queryGuestLibrarySymbols(String library, String filter, int limit);
+
+    public static native int hookJavaMethod(
+            Object targetMember,
+            Class<?> declaringClass,
+            Object stubMethod,
+            boolean isStatic,
+            boolean isConstructor,
+            String methodName,
+            String jniSignature,
+            String shorty,
+            Object[] outBackup);
+
+    public static native boolean unhookJavaMethod(int slot);
+
+    public static native void clearJavaHooks();
+
+    public static void enableSfiAudit(boolean enabled, String tracePath) {
+        sSfiAuditEnabled = enabled;
+        configureSfiAudit(enabled, tracePath);
+    }
+
+    public static boolean isSfiAuditEnabled() {
+        return sSfiAuditEnabled;
+    }
 
 
     // Bridge authorization compares Android app UIDs even inside a virtual guest.

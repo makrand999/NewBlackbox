@@ -30,6 +30,7 @@ import black.android.content.pm.BRUserInfo;
 import black.android.util.BRSingleton;
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.app.BActivityThread;
+import top.niunaijun.blackbox.core.NativeCore;
 import top.niunaijun.blackbox.core.env.AppSystemEnv;
 import top.niunaijun.blackbox.entity.AppConfig;
 import top.niunaijun.blackbox.entity.am.RunningAppProcessInfo;
@@ -518,12 +519,44 @@ public class IActivityManagerProxy extends ClassInvocationStub {
         }
     }
 
+    private static boolean isGuestInitiatedCall() {
+        StackTraceElement[] trace = Thread.currentThread().getStackTrace();
+        for (StackTraceElement el : trace) {
+            String cls = el.getClassName();
+            if (cls == null
+                    || cls.startsWith("dalvik.")
+                    || cls.startsWith("java.")
+                    || cls.startsWith("javax.")
+                    || cls.startsWith("sun.")
+                    || cls.startsWith("com.sun.")
+                    || cls.startsWith("jdk.")
+                    || cls.startsWith("libcore.")
+                    || cls.startsWith("android.")
+                    || cls.startsWith("com.android.")
+                    || cls.startsWith("top.niunaijun.blackbox.")
+                    || cls.startsWith("$Proxy")) {
+                continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
     @ProxyMethod("getRunningAppProcesses")
     public static class GetRunningAppProcesses extends MethodHook {
 
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            if (BlackBoxCore.get().isServerProcess()) {
+                return method.invoke(who, args);
+            }
             RunningAppProcessInfo runningAppProcesses = BActivityManager.get().getRunningAppProcesses(BActivityThread.getAppPackageName(), BActivityThread.getUserId());
+            int count = (runningAppProcesses != null && runningAppProcesses.mAppProcessInfoList != null)
+                    ? runningAppProcesses.mAppProcessInfoList.size() : 0;
+            if (NativeCore.isSfiAuditEnabled() && isGuestInitiatedCall()) {
+                NativeCore.recordJavaAuditEvent(
+                        "AM_QUERY", "JAVA", "getRunningAppProcesses", "SPOOFED", "count=" + count);
+            }
             if (runningAppProcesses == null) {
                 return new ArrayList<>();
             }
@@ -537,6 +570,12 @@ public class IActivityManagerProxy extends ClassInvocationStub {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             RunningServiceInfo runningServices = BActivityManager.get().getRunningServices(BActivityThread.getAppPackageName(), BActivityThread.getUserId());
+            int count = (runningServices != null && runningServices.mRunningServiceInfoList != null)
+                    ? runningServices.mRunningServiceInfoList.size() : 0;
+            if (NativeCore.isSfiAuditEnabled() && isGuestInitiatedCall()) {
+                NativeCore.recordJavaAuditEvent(
+                        "AM_QUERY", "JAVA", "getServices", "SPOOFED", "count=" + count);
+            }
             if (runningServices == null) {
                 return new ArrayList<>();
             }
@@ -634,6 +673,9 @@ public class IActivityManagerProxy extends ClassInvocationStub {
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             int intentIndex = getIntentIndex(args);
             Intent intent = (Intent) args[intentIndex];
+            if (!top.niunaijun.blackbox.bridge.scripts.GuestScriptRuntime.handleIntent("send_broadcast", intent)) {
+                return 0;
+            }
             if (AppSystemEnv.targetsHostGooglePackage(intent)) {
                 return method.invoke(who, args);
             }

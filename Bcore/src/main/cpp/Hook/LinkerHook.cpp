@@ -3,6 +3,7 @@
 #include "Log.h"
 #include "PltHook.h"
 #include "Utils/AntiDetection.h"
+#include "Utils/SfiAudit.h"
 #include "xdl.h"
 
 #include <android/dlext.h>
@@ -18,16 +19,23 @@ namespace {
 
 int (*orig_dl_iterate_phdr)(int (*callback)(struct dl_phdr_info *, size_t, void *), void *data) = nullptr;
 int (*orig_dladdr)(const void *addr, Dl_info *info) = nullptr;
+int (*orig_loader_dl_iterate_phdr)(int (*callback)(struct dl_phdr_info *, size_t, void *), void *data) = nullptr;
+int (*orig_loader_dladdr)(const void *addr, Dl_info *info) = nullptr;
 void *(*orig_dlopen)(const char *filename, int flags) = nullptr;
 void *(*orig_android_dlopen_ext)(const char *filename, int flags, const android_dlextinfo *extinfo) = nullptr;
+void *(*orig_dlsym)(void *handle, const char *symbol) = nullptr;
 void *(*loader_dlopen)(const char *filename, int flags, const void *caller_addr) = nullptr;
 void *(*loader_android_dlopen_ext)(const char *filename, int flags, const android_dlextinfo *extinfo, const void *caller_addr) = nullptr;
 
 thread_local bool t_in_linker_refresh = false;
+thread_local bool t_in_dlsym = false;
+thread_local bool t_in_loader_hook = false;
 
 struct IterateFilterContext {
     int (*user_cb)(struct dl_phdr_info *, size_t, void *);
     void *user_data;
+    uintptr_t caller_pc;
+    bool logged_hidden;
 };
 
 int filteredIterateCallback(struct dl_phdr_info *info, size_t size, void *arg) {
@@ -37,6 +45,13 @@ int filteredIterateCallback(struct dl_phdr_info *info, size_t size, void *arg) {
     }
     if (info != nullptr && info->dlpi_name != nullptr && info->dlpi_name[0] != '\0') {
         if (IO::shouldHideLinkerPath(info->dlpi_name)) {
+            if (!ctx->logged_hidden && SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(ctx->caller_pc)) {
+                ctx->logged_hidden = true;
+                SfiAudit::recordEvent(
+                        SfiLayer::kPlt, SfiCategory::kLinkerEnum, SfiAction::kBlocked,
+                        SfiSeverity::kProbe, ctx->caller_pc, -1, info->dlpi_addr, 0,
+                        "dl_iterate_phdr", "hidden_host_module");
+            }
             return 0;
         }
         std::string cleanName;
@@ -69,23 +84,33 @@ void refreshAfterDlopen() {
 }
 
 int new_dl_iterate_phdr(int (*callback)(struct dl_phdr_info *, size_t, void *), void *data) {
-    if (!orig_dl_iterate_phdr) {
+    auto *rawFn = orig_loader_dl_iterate_phdr ? orig_loader_dl_iterate_phdr : orig_dl_iterate_phdr;
+    if (!rawFn) {
         return 0;
     }
     if (!callback) {
-        return orig_dl_iterate_phdr(callback, data);
+        return rawFn(callback, data);
     }
-    IterateFilterContext ctx{callback, data};
-    return orig_dl_iterate_phdr(filteredIterateCallback, &ctx);
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    IterateFilterContext ctx{callback, data, callerPc, false};
+    return rawFn(filteredIterateCallback, &ctx);
 }
 
 int new_dladdr(const void *addr, Dl_info *info) {
-    if (!orig_dladdr) {
+    auto *rawFn = orig_loader_dladdr ? orig_loader_dladdr : orig_dladdr;
+    if (!rawFn) {
         return 0;
     }
-    int ret = orig_dladdr(addr, info);
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    int ret = rawFn(addr, info);
     if (ret != 0 && info != nullptr && info->dli_fname != nullptr) {
         if (IO::shouldHideLinkerPath(info->dli_fname)) {
+            if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+                SfiAudit::recordEvent(
+                        SfiLayer::kPlt, SfiCategory::kLinkerEnum, SfiAction::kBlocked,
+                        SfiSeverity::kProbe, callerPc, -1,
+                        reinterpret_cast<uintptr_t>(addr), 0, "dladdr", "hidden_host_addr");
+            }
             memset(info, 0, sizeof(*info));
             return 0;
         }
@@ -97,6 +122,82 @@ int new_dladdr(const void *addr, Dl_info *info) {
     return ret;
 }
 
+int new_loader_dl_iterate_phdr(int (*callback)(struct dl_phdr_info *, size_t, void *), void *data) {
+    if (!orig_loader_dl_iterate_phdr) {
+        return 0;
+    }
+    if (!callback || t_in_loader_hook || t_in_linker_refresh) {
+        return orig_loader_dl_iterate_phdr(callback, data);
+    }
+    struct LoaderGuard {
+        LoaderGuard() { t_in_loader_hook = true; }
+        ~LoaderGuard() { t_in_loader_hook = false; }
+    } guard;
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (SfiAudit::isCallerHost(callerPc)) {
+        return orig_loader_dl_iterate_phdr(callback, data);
+    }
+    IterateFilterContext ctx{callback, data, callerPc, false};
+    return orig_loader_dl_iterate_phdr(filteredIterateCallback, &ctx);
+}
+
+int new_loader_dladdr(const void *addr, Dl_info *info) {
+    if (!orig_loader_dladdr) {
+        return 0;
+    }
+    if (t_in_loader_hook || t_in_linker_refresh) {
+        return orig_loader_dladdr(addr, info);
+    }
+    struct LoaderGuard {
+        LoaderGuard() { t_in_loader_hook = true; }
+        ~LoaderGuard() { t_in_loader_hook = false; }
+    } guard;
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (SfiAudit::isCallerHost(callerPc)) {
+        return orig_loader_dladdr(addr, info);
+    }
+    int ret = orig_loader_dladdr(addr, info);
+    if (ret != 0 && info != nullptr && info->dli_fname != nullptr) {
+        if (IO::shouldHideLinkerPath(info->dli_fname)) {
+            if (SfiAudit::isEnabled()) {
+                SfiAudit::recordEvent(
+                        SfiLayer::kPlt, SfiCategory::kLinkerEnum, SfiAction::kBlocked,
+                        SfiSeverity::kProbe, callerPc, -1,
+                        reinterpret_cast<uintptr_t>(addr), 0, "dladdr", "libdl_got_intercept");
+            }
+            memset(info, 0, sizeof(*info));
+            return 0;
+        }
+        std::string cleanName;
+        if (IO::rewriteLinkerPath(info->dli_fname, cleanName)) {
+            info->dli_fname = internCleanLinkerPath(cleanName);
+        }
+    }
+    return ret;
+}
+
+void *new_dlsym(void *handle, const char *symbol) {
+    if (!orig_dlsym) {
+        return nullptr;
+    }
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (!t_in_dlsym && symbol != nullptr && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+        t_in_dlsym = true;
+        void *rep = PltHook::findReplacement(symbol);
+        if (rep != nullptr) {
+            if (SfiAudit::isEnabled()) {
+                SfiAudit::recordEvent(
+                        SfiLayer::kDlsym, SfiCategory::kHookBypass, SfiAction::kIntercepted,
+                        SfiSeverity::kBypass, callerPc, -1, 0, 0, symbol, "dlsym_hook_bypass");
+            }
+            t_in_dlsym = false;
+            return rep;
+        }
+        t_in_dlsym = false;
+    }
+    return orig_dlsym(handle, symbol);
+}
+
 bool isDisallowedDlopenPath(const char *filename) {
     return filename != nullptr && filename[0] == '/'
             && (AntiDetection::isBlockedPath(filename) || IO::isDirectHostProbe(filename));
@@ -105,6 +206,13 @@ bool isDisallowedDlopenPath(const char *filename) {
 void *new_dlopen(const char *filename, int flags) {
     if (!orig_dlopen && !loader_dlopen) {
         return nullptr;
+    }
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (SfiAudit::isEnabled() && filename != nullptr && !SfiAudit::isCallerSystemOrHost(callerPc)
+            && IO::containsHostLeakMarker(filename)) {
+        uintptr_t fp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+        SfiAudit::recordCriticalHostLeak(
+                SfiLayer::kPlt, -1, callerPc, callerPc, fp, fp, filename, "dlopen_host_path_leak");
     }
     if (isDisallowedDlopenPath(filename)) {
         return nullptr;
@@ -126,6 +234,13 @@ void *new_dlopen(const char *filename, int flags) {
 void *new_android_dlopen_ext(const char *filename, int flags, const android_dlextinfo *extinfo) {
     if (!orig_android_dlopen_ext && !loader_android_dlopen_ext) {
         return nullptr;
+    }
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (SfiAudit::isEnabled() && filename != nullptr && !SfiAudit::isCallerSystemOrHost(callerPc)
+            && IO::containsHostLeakMarker(filename)) {
+        uintptr_t fp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+        SfiAudit::recordCriticalHostLeak(
+                SfiLayer::kPlt, -1, callerPc, callerPc, fp, fp, filename, "dlopen_host_path_leak");
     }
     if (isDisallowedDlopenPath(filename)) {
         return nullptr;
@@ -208,8 +323,22 @@ void LinkerHook::init() {
                          reinterpret_cast<void **>(&orig_dlopen), count);
     registerWithFallback("android_dlopen_ext", reinterpret_cast<void *>(new_android_dlopen_ext),
                          reinterpret_cast<void **>(&orig_android_dlopen_ext), count);
+    registerWithFallback("dlsym", reinterpret_cast<void *>(new_dlsym),
+                         reinterpret_cast<void **>(&orig_dlsym), count);
     if (orig_dl_iterate_phdr != nullptr) {
         PltHook::setRawDlIteratePhdr(orig_dl_iterate_phdr);
     }
-    ALOGD("LinkerHook: Registered %d dynamic linker PLT hooks", count);
+    size_t libdlPatched = 0;
+    libdlPatched += PltHook::patchModuleSymbol(
+            "libdl.so", "__loader_dl_iterate_phdr",
+            reinterpret_cast<void *>(new_loader_dl_iterate_phdr),
+            reinterpret_cast<void **>(&orig_loader_dl_iterate_phdr));
+    libdlPatched += PltHook::patchModuleSymbol(
+            "libdl.so", "__loader_dladdr",
+            reinterpret_cast<void *>(new_loader_dladdr),
+            reinterpret_cast<void **>(&orig_loader_dladdr));
+    if (orig_loader_dl_iterate_phdr != nullptr) {
+        PltHook::setRawDlIteratePhdr(orig_loader_dl_iterate_phdr);
+    }
+    ALOGD("LinkerHook: Registered %d dynamic linker PLT hooks (libdl slots=%zu)", count, libdlPatched);
 }

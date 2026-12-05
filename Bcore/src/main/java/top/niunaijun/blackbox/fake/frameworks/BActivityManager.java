@@ -18,6 +18,7 @@ import top.niunaijun.blackbox.entity.am.PendingResultData;
 import top.niunaijun.blackbox.entity.am.RunningAppProcessInfo;
 import top.niunaijun.blackbox.entity.am.RunningServiceInfo;
 import top.niunaijun.blackbox.utils.Slog;
+import top.niunaijun.blackbox.utils.compat.ActivityManagerCompat;
 
 
 public class BActivityManager extends BlackManager<IBActivityManagerService> {
@@ -84,7 +85,7 @@ public class BActivityManager extends BlackManager<IBActivityManagerService> {
         }
     }
 
-    public void startActivity(Intent intent, int userId) {
+    public int startActivity(Intent intent, int userId) {
         int retryCount = 0;
         final int maxRetries = 3;
         
@@ -92,8 +93,7 @@ public class BActivityManager extends BlackManager<IBActivityManagerService> {
             try {
                 IBActivityManagerService service = getService();
                 if (service != null) {
-                    service.startActivity(intent, userId);
-                    return; 
+                    return service.startActivity(intent, userId);
                 } else {
                     Slog.w(TAG, "ActivityManager service is null, retry " + (retryCount + 1) + "/" + maxRetries);
                     
@@ -124,6 +124,7 @@ public class BActivityManager extends BlackManager<IBActivityManagerService> {
         }
         
         Slog.e(TAG, "Failed to start activity after " + maxRetries + " retries");
+        return ActivityManagerCompat.START_CANCELED;
     }
 
     public int startActivityAms(int userId, Intent intent, String resolvedType, IBinder resultTo, String resultWho, int requestCode, int flags, Bundle options) {
@@ -447,5 +448,17 @@ public class BActivityManager extends BlackManager<IBActivityManagerService> {
             e.printStackTrace();
         }
         return -1;
+    }
+
+    public Bundle queryGuestSfiAudit(String packageName, int userId, String command) {
+        try {
+            IBActivityManagerService service = getService();
+            if (service != null) {
+                return service.queryGuestSfiAudit(packageName, userId, command);
+            }
+        } catch (RemoteException e) {
+            e.printStackTrace();
+        }
+        return null;
     }
 }

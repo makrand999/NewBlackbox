@@ -1,9 +1,11 @@
 #include "FileSystemHook.h"
+#include "Hook/SeccompHook.h"
 #include "IO.h"
 #include "Log.h"
 #include "PltHook.h"
 #include "Utils/AntiDetection.h"
 #include "Utils/RawSyscall.h"
+#include "Utils/SfiAudit.h"
 
 #include <cstring>
 #include <dirent.h>
@@ -16,11 +18,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string>
+#include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
+#include <sys/system_properties.h>
 #include <sys/uio.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 namespace {
@@ -83,24 +89,122 @@ bool isBlockedPathWithErrno(const char *pathname, int dirfd, int &errnoOut) {
     return false;
 }
 
-bool isBlockedPath(const char *pathname, int dirfd = AT_FDCWD) {
+bool isProcSelinuxAttrPath(const char *path) {
+    return path != nullptr
+            && strncmp(path, "/proc/", 6) == 0
+            && strstr(path, "/attr/") != nullptr;
+}
+
+bool isSensitivePropName(const char *name) {
+    if (!name || name[0] == '\0') return false;
+    static const char *const kSensitivePrefixes[] = {
+        "ro.debuggable",
+        "ro.secure",
+        "ro.adb.",
+        "service.adb.",
+        "sys.usb.",
+        "init.svc.",
+        "ro.build.",
+        "ro.product.",
+        "ro.hardware",
+        "ro.boot.",
+        "ro.kernel.",
+        "ro.serialno",
+        "dalvik.vm.",
+        "gsm.version.",
+        "persist.sys.",
+    };
+    for (const char *prefix : kSensitivePrefixes) {
+        size_t len = strlen(prefix);
+        if (strncmp(name, prefix, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+SfiCategory classifyPltPathCategory(const char *path) {
+    if (!path) return SfiCategory::kHostPathProbe;
+    if (strncmp(path, "/proc/", 6) == 0) {
+        if (strstr(path, "/maps") || strstr(path, "/smaps") || strstr(path, "/numa_maps")) {
+            return SfiCategory::kProcMaps;
+        }
+        if (strstr(path, "/mem")) {
+            return SfiCategory::kProcMem;
+        }
+        if (isProcSelinuxAttrPath(path)) {
+            return SfiCategory::kSelinuxAttr;
+        }
+        return SfiCategory::kProcInfo;
+    }
+    return SfiCategory::kHostPathProbe;
+}
+
+void auditPltPathAccess(const char *origPath, const char *effectivePath, bool blocked, uintptr_t callerPc, const char *detail) {
+    if (!SfiAudit::isEnabled() || !origPath || SfiAudit::isCallerSystemOrHost(callerPc)) {
+        return;
+    }
+    if (IO::containsHostLeakMarker(origPath)) {
+        uintptr_t fp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+        SfiAudit::recordCriticalHostLeak(SfiLayer::kPlt, -1, callerPc, callerPc, fp, fp, origPath, "plt_host_path_leak");
+    }
+    if (blocked) {
+        SfiCategory cat = classifyPltPathCategory(origPath);
+        SfiSeverity sev = (cat == SfiCategory::kProcMem) ? SfiSeverity::kRawMemFault : SfiSeverity::kProbe;
+        SfiAudit::recordEvent(SfiLayer::kPlt, cat, SfiAction::kBlocked, sev, callerPc, -1, 0, 0, origPath, detail);
+    } else if (strncmp(origPath, "/proc/", 6) == 0 && effectivePath != origPath) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt,
+                classifyPltPathCategory(origPath),
+                SfiAction::kSpoofed,
+                SfiSeverity::kProbe,
+                callerPc,
+                -1,
+                0,
+                0,
+                origPath,
+                detail);
+    } else if (isProcSelinuxAttrPath(origPath)) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt,
+                SfiCategory::kSelinuxAttr,
+                SfiAction::kAllowed,
+                SfiSeverity::kProbe,
+                callerPc,
+                -1,
+                0,
+                0,
+                origPath,
+                "proc_selinux_attr");
+    }
+}
+
+bool isBlockedPath(const char *pathname, int dirfd = AT_FDCWD, uintptr_t callerPc = 0) {
     int err = ENOENT;
     if (isBlockedPathWithErrno(pathname, dirfd, err)) {
+        auditPltPathAccess(pathname, pathname, true, callerPc, "blocked_path");
         errno = err;
         return true;
     }
     return false;
 }
 
-const char *redirectAbsOrPass(const char *pathname, std::string &scratch) {
+const char *redirectAbsOrPass(const char *pathname, std::string &scratch, uintptr_t callerPc = 0) {
     if (!pathname || pathname[0] != '/' || t_in_hook) {
         return pathname;
     }
     HookGuard guard;
-    return IO::redirectPath(pathname, scratch);
+    const char *res = IO::redirectPath(pathname, scratch);
+    auditPltPathAccess(pathname, res, false, callerPc, "proc_spoofed");
+    return res;
 }
 
-const char *redirectAtOrPass(int dirfd, const char *pathname, std::string &scratch, std::string *resolvedOut = nullptr) {
+const char *redirectAtOrPass(
+        int dirfd,
+        const char *pathname,
+        std::string &scratch,
+        std::string *resolvedOut = nullptr,
+        uintptr_t callerPc = 0) {
     if (!pathname || t_in_hook) {
         return pathname;
     }
@@ -108,7 +212,7 @@ const char *redirectAtOrPass(int dirfd, const char *pathname, std::string &scrat
         if (resolvedOut) {
             *resolvedOut = pathname;
         }
-        return redirectAbsOrPass(pathname, scratch);
+        return redirectAbsOrPass(pathname, scratch, callerPc);
     }
     if (dirfd == AT_FDCWD || dirfd < 0 || pathname[0] == '\0') {
         return pathname;
@@ -125,7 +229,12 @@ const char *redirectAtOrPass(int dirfd, const char *pathname, std::string &scrat
     char redirBuf[PATH_MAX];
     const char *mapped = IO::redirectPathSafe(full, redirBuf, sizeof(redirBuf));
     if (mapped != full) {
+        auditPltPathAccess(full, mapped, false, callerPc, "proc_spoofed");
         scratch = mapped;
+        return scratch.c_str();
+    }
+    if (strstr(pathname, "..") != nullptr) {
+        scratch = full;
         return scratch.c_str();
     }
     return pathname;
@@ -265,16 +374,27 @@ char *(*orig_getcwd)(char *buf, size_t size) = nullptr;
 uid_t (*orig_getuid)(void) = nullptr;
 uid_t (*orig_geteuid)(void) = nullptr;
 int (*orig_getresuid)(uid_t *ruid, uid_t *euid, uid_t *suid) = nullptr;
+pid_t (*orig_getppid)(void) = nullptr;
+ssize_t (*orig_getxattr)(const char *path, const char *name, void *value, size_t size) = nullptr;
+ssize_t (*orig_lgetxattr)(const char *path, const char *name, void *value, size_t size) = nullptr;
+ssize_t (*orig_fgetxattr)(int fd, const char *name, void *value, size_t size) = nullptr;
+int (*orig_system_property_get)(const char *name, char *value) = nullptr;
+const prop_info *(*orig_system_property_find)(const char *name) = nullptr;
 int (*orig_mincore)(void *addr, size_t length, unsigned char *vec) = nullptr;
+int (*orig_msync)(void *addr, size_t length, int flags) = nullptr;
+int (*orig_madvise)(void *addr, size_t length, int advice) = nullptr;
+int (*orig_mlock)(const void *addr, size_t len) = nullptr;
 ssize_t (*orig_process_vm_readv)(pid_t pid, const struct iovec *local_iov, unsigned long liovcnt,
                                  const struct iovec *remote_iov, unsigned long riovcnt, unsigned long flags) = nullptr;
+long (*orig_syscall)(long number, ...) = nullptr;
 
 int new_open(const char *pathname, int flags, ...) {
-    if (isBlockedPath(pathname)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, AT_FDCWD, callerPc)) {
         return -1;
     }
     std::string scratch;
-    const char *effective = redirectAbsOrPass(pathname, scratch);
+    const char *effective = redirectAbsOrPass(pathname, scratch, callerPc);
     bool hasMode = (flags & O_CREAT) != 0;
 #ifdef O_TMPFILE
     if ((flags & O_TMPFILE) == O_TMPFILE) {
@@ -286,17 +406,20 @@ int new_open(const char *pathname, int flags, ...) {
         va_start(args, flags);
         mode_t mode = static_cast<mode_t>(va_arg(args, int));
         va_end(args);
+        SeccompHook::ScopedTrustedGate gate;
         return orig_open(effective, flags, mode);
     }
+    SeccompHook::ScopedTrustedGate gate;
     return orig_open(effective, flags);
 }
 
 int new_open64(const char *pathname, int flags, ...) {
-    if (isBlockedPath(pathname)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, AT_FDCWD, callerPc)) {
         return -1;
     }
     std::string scratch;
-    const char *effective = redirectAbsOrPass(pathname, scratch);
+    const char *effective = redirectAbsOrPass(pathname, scratch, callerPc);
     bool hasMode = (flags & O_CREAT) != 0;
 #ifdef O_TMPFILE
     if ((flags & O_TMPFILE) == O_TMPFILE) {
@@ -308,25 +431,31 @@ int new_open64(const char *pathname, int flags, ...) {
         va_start(args, flags);
         mode_t mode = static_cast<mode_t>(va_arg(args, int));
         va_end(args);
+        SeccompHook::ScopedTrustedGate gate;
         return orig_open64(effective, flags, mode);
     }
+    SeccompHook::ScopedTrustedGate gate;
     return orig_open64(effective, flags);
 }
 
 int new_open_2(const char *pathname, int flags) {
-    if (isBlockedPath(pathname)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, AT_FDCWD, callerPc)) {
         return -1;
     }
     std::string scratch;
-    return orig_open_2(redirectAbsOrPass(pathname, scratch), flags);
+    const char *effective = redirectAbsOrPass(pathname, scratch, callerPc);
+    SeccompHook::ScopedTrustedGate gate;
+    return orig_open_2(effective, flags);
 }
 
 int new_openat(int dirfd, const char *pathname, int flags, ...) {
-    if (isBlockedPath(pathname, dirfd)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, dirfd, callerPc)) {
         return -1;
     }
     std::string scratch;
-    const char *effective = redirectAtOrPass(dirfd, pathname, scratch);
+    const char *effective = redirectAtOrPass(dirfd, pathname, scratch, nullptr, callerPc);
     bool hasMode = (flags & O_CREAT) != 0;
 #ifdef O_TMPFILE
     if ((flags & O_TMPFILE) == O_TMPFILE) {
@@ -338,17 +467,20 @@ int new_openat(int dirfd, const char *pathname, int flags, ...) {
         va_start(args, flags);
         mode_t mode = static_cast<mode_t>(va_arg(args, int));
         va_end(args);
+        SeccompHook::ScopedTrustedGate gate;
         return orig_openat(dirfd, effective, flags, mode);
     }
+    SeccompHook::ScopedTrustedGate gate;
     return orig_openat(dirfd, effective, flags);
 }
 
 int new_openat64(int dirfd, const char *pathname, int flags, ...) {
-    if (isBlockedPath(pathname, dirfd)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, dirfd, callerPc)) {
         return -1;
     }
     std::string scratch;
-    const char *effective = redirectAtOrPass(dirfd, pathname, scratch);
+    const char *effective = redirectAtOrPass(dirfd, pathname, scratch, nullptr, callerPc);
     bool hasMode = (flags & O_CREAT) != 0;
 #ifdef O_TMPFILE
     if ((flags & O_TMPFILE) == O_TMPFILE) {
@@ -360,33 +492,44 @@ int new_openat64(int dirfd, const char *pathname, int flags, ...) {
         va_start(args, flags);
         mode_t mode = static_cast<mode_t>(va_arg(args, int));
         va_end(args);
+        SeccompHook::ScopedTrustedGate gate;
         return orig_openat64(dirfd, effective, flags, mode);
     }
+    SeccompHook::ScopedTrustedGate gate;
     return orig_openat64(dirfd, effective, flags);
 }
 
 int new_openat_2(int dirfd, const char *pathname, int flags) {
-    if (isBlockedPath(pathname, dirfd)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, dirfd, callerPc)) {
         return -1;
     }
     std::string scratch;
-    return orig_openat_2(dirfd, redirectAtOrPass(dirfd, pathname, scratch), flags);
+    const char *effective = redirectAtOrPass(dirfd, pathname, scratch, nullptr, callerPc);
+    SeccompHook::ScopedTrustedGate gate;
+    return orig_openat_2(dirfd, effective, flags);
 }
 
 FILE *new_fopen(const char *pathname, const char *mode) {
-    if (isBlockedPath(pathname)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, AT_FDCWD, callerPc)) {
         return nullptr;
     }
     std::string scratch;
-    return orig_fopen(redirectAbsOrPass(pathname, scratch), mode);
+    const char *effective = redirectAbsOrPass(pathname, scratch, callerPc);
+    SeccompHook::ScopedTrustedGate gate;
+    return orig_fopen(effective, mode);
 }
 
 FILE *new_fopen64(const char *pathname, const char *mode) {
-    if (isBlockedPath(pathname)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, AT_FDCWD, callerPc)) {
         return nullptr;
     }
     std::string scratch;
-    return orig_fopen64(redirectAbsOrPass(pathname, scratch), mode);
+    const char *effective = redirectAbsOrPass(pathname, scratch, callerPc);
+    SeccompHook::ScopedTrustedGate gate;
+    return orig_fopen64(effective, mode);
 }
 
 FILE *new_freopen(const char *pathname, const char *mode, FILE *stream) {
@@ -394,7 +537,9 @@ FILE *new_freopen(const char *pathname, const char *mode, FILE *stream) {
         return nullptr;
     }
     std::string scratch;
-    return orig_freopen(redirectAbsOrPass(pathname, scratch), mode, stream);
+    const char *effective = redirectAbsOrPass(pathname, scratch);
+    SeccompHook::ScopedTrustedGate gate;
+    return orig_freopen(effective, mode, stream);
 }
 
 FILE *new_freopen64(const char *pathname, const char *mode, FILE *stream) {
@@ -402,61 +547,93 @@ FILE *new_freopen64(const char *pathname, const char *mode, FILE *stream) {
         return nullptr;
     }
     std::string scratch;
-    return orig_freopen64(redirectAbsOrPass(pathname, scratch), mode, stream);
+    const char *effective = redirectAbsOrPass(pathname, scratch);
+    SeccompHook::ScopedTrustedGate gate;
+    return orig_freopen64(effective, mode, stream);
 }
 
 int new_access(const char *pathname, int mode) {
-    if (isBlockedPath(pathname)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, AT_FDCWD, callerPc)) {
         return -1;
     }
     std::string scratch;
-    return orig_access(redirectAbsOrPass(pathname, scratch), mode);
+    const char *effective = redirectAbsOrPass(pathname, scratch, callerPc);
+    SeccompHook::ScopedTrustedGate gate;
+    return orig_access(effective, mode);
 }
 
 int new_faccessat(int dirfd, const char *pathname, int mode, int flags) {
-    if (isBlockedPath(pathname, dirfd)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, dirfd, callerPc)) {
         return -1;
     }
     std::string scratch;
-    return orig_faccessat(dirfd, redirectAtOrPass(dirfd, pathname, scratch), mode, flags);
+    const char *effective = redirectAtOrPass(dirfd, pathname, scratch, nullptr, callerPc);
+    SeccompHook::ScopedTrustedGate gate;
+    return orig_faccessat(dirfd, effective, mode, flags);
 }
 
 int new_stat(const char *pathname, struct stat *statbuf) {
-    if (isBlockedPath(pathname)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, AT_FDCWD, callerPc)) {
         return -1;
     }
     std::string scratch;
-    int ret = orig_stat(redirectAbsOrPass(pathname, scratch), statbuf);
+    const char *effective = redirectAbsOrPass(pathname, scratch, callerPc);
+    int ret;
+    {
+        SeccompHook::ScopedTrustedGate gate;
+        ret = orig_stat(effective, statbuf);
+    }
     if (ret == 0) spoofStatUid(statbuf);
     return ret;
 }
 
 int new_stat64(const char *pathname, struct stat64 *statbuf) {
-    if (isBlockedPath(pathname)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, AT_FDCWD, callerPc)) {
         return -1;
     }
     std::string scratch;
-    int ret = orig_stat64(redirectAbsOrPass(pathname, scratch), statbuf);
+    const char *effective = redirectAbsOrPass(pathname, scratch, callerPc);
+    int ret;
+    {
+        SeccompHook::ScopedTrustedGate gate;
+        ret = orig_stat64(effective, statbuf);
+    }
     if (ret == 0) spoofStatUid(statbuf);
     return ret;
 }
 
 int new_lstat(const char *pathname, struct stat *statbuf) {
-    if (isBlockedPath(pathname)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, AT_FDCWD, callerPc)) {
         return -1;
     }
     std::string scratch;
-    int ret = orig_lstat(redirectAbsOrPass(pathname, scratch), statbuf);
+    const char *effective = redirectAbsOrPass(pathname, scratch, callerPc);
+    int ret;
+    {
+        SeccompHook::ScopedTrustedGate gate;
+        ret = orig_lstat(effective, statbuf);
+    }
     if (ret == 0) spoofStatUid(statbuf);
     return ret;
 }
 
 int new_lstat64(const char *pathname, struct stat64 *statbuf) {
-    if (isBlockedPath(pathname)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, AT_FDCWD, callerPc)) {
         return -1;
     }
     std::string scratch;
-    int ret = orig_lstat64(redirectAbsOrPass(pathname, scratch), statbuf);
+    const char *effective = redirectAbsOrPass(pathname, scratch, callerPc);
+    int ret;
+    {
+        SeccompHook::ScopedTrustedGate gate;
+        ret = orig_lstat64(effective, statbuf);
+    }
     if (ret == 0) spoofStatUid(statbuf);
     return ret;
 }
@@ -474,31 +651,49 @@ int new_fstat64(int fd, struct stat64 *statbuf) {
 }
 
 int new_fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
-    if (isBlockedPath(pathname, dirfd)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, dirfd, callerPc)) {
         return -1;
     }
     std::string scratch;
-    int ret = orig_fstatat(dirfd, redirectAtOrPass(dirfd, pathname, scratch), statbuf, flags);
+    const char *effective = redirectAtOrPass(dirfd, pathname, scratch, nullptr, callerPc);
+    int ret;
+    {
+        SeccompHook::ScopedTrustedGate gate;
+        ret = orig_fstatat(dirfd, effective, statbuf, flags);
+    }
     if (ret == 0) spoofStatUid(statbuf);
     return ret;
 }
 
 int new_fstatat64(int dirfd, const char *pathname, struct stat64 *statbuf, int flags) {
-    if (isBlockedPath(pathname, dirfd)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, dirfd, callerPc)) {
         return -1;
     }
     std::string scratch;
-    int ret = orig_fstatat64(dirfd, redirectAtOrPass(dirfd, pathname, scratch), statbuf, flags);
+    const char *effective = redirectAtOrPass(dirfd, pathname, scratch, nullptr, callerPc);
+    int ret;
+    {
+        SeccompHook::ScopedTrustedGate gate;
+        ret = orig_fstatat64(dirfd, effective, statbuf, flags);
+    }
     if (ret == 0) spoofStatUid(statbuf);
     return ret;
 }
 
 int new_statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct statx *statxbuf) {
-    if (isBlockedPath(pathname, dirfd)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, dirfd, callerPc)) {
         return -1;
     }
     std::string scratch;
-    int ret = orig_statx(dirfd, redirectAtOrPass(dirfd, pathname, scratch), flags, mask, statxbuf);
+    const char *effective = redirectAtOrPass(dirfd, pathname, scratch, nullptr, callerPc);
+    int ret;
+    {
+        SeccompHook::ScopedTrustedGate gate;
+        ret = orig_statx(dirfd, effective, flags, mask, statxbuf);
+    }
     if (ret == 0) spoofStatxUid(statxbuf);
     return ret;
 }
@@ -629,43 +824,65 @@ ssize_t reverseMapReadlinkBuf(const char *pathname, ssize_t ret, char *buf, size
 }
 
 ssize_t new_readlink(const char *pathname, char *buf, size_t bufsiz) {
-    if (isBlockedPath(pathname)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, AT_FDCWD, callerPc)) {
         return -1;
     }
     std::string scratch;
-    ssize_t ret = orig_readlink(redirectAbsOrPass(pathname, scratch), buf, bufsiz);
+    const char *effective = redirectAbsOrPass(pathname, scratch, callerPc);
+    ssize_t ret;
+    {
+        SeccompHook::ScopedTrustedGate gate;
+        ret = orig_readlink(effective, buf, bufsiz);
+    }
     return reverseMapReadlinkBuf(pathname, ret, buf, bufsiz);
 }
 
 ssize_t new_readlink_chk(const char *pathname, char *buf, size_t len, size_t buflen) {
-    if (isBlockedPath(pathname)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, AT_FDCWD, callerPc)) {
         return -1;
     }
     std::string scratch;
-    ssize_t ret = orig_readlink_chk(redirectAbsOrPass(pathname, scratch), buf, len, buflen);
+    const char *effective = redirectAbsOrPass(pathname, scratch, callerPc);
+    ssize_t ret;
+    {
+        SeccompHook::ScopedTrustedGate gate;
+        ret = orig_readlink_chk(effective, buf, len, buflen);
+    }
     return reverseMapReadlinkBuf(pathname, ret, buf, len);
 }
 
 ssize_t new_readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
-    if (isBlockedPath(pathname, dirfd)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, dirfd, callerPc)) {
         return -1;
     }
     std::string scratch;
     std::string resolved;
-    const char *effective = redirectAtOrPass(dirfd, pathname, scratch, &resolved);
-    ssize_t ret = orig_readlinkat(dirfd, effective, buf, bufsiz);
+    const char *effective = redirectAtOrPass(dirfd, pathname, scratch, &resolved, callerPc);
+    ssize_t ret;
+    {
+        SeccompHook::ScopedTrustedGate gate;
+        ret = orig_readlinkat(dirfd, effective, buf, bufsiz);
+    }
     const char *checkPath = !resolved.empty() ? resolved.c_str() : pathname;
     return reverseMapReadlinkBuf(checkPath, ret, buf, bufsiz);
 }
 
 ssize_t new_readlinkat_chk(int dirfd, const char *pathname, char *buf, size_t len, size_t buflen) {
-    if (isBlockedPath(pathname, dirfd)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, dirfd, callerPc)) {
         return -1;
     }
     std::string scratch;
     std::string resolved;
-    const char *effective = redirectAtOrPass(dirfd, pathname, scratch, &resolved);
-    ssize_t ret = orig_readlinkat_chk(dirfd, effective, buf, len, buflen);
+    const char *effective = redirectAtOrPass(dirfd, pathname, scratch, &resolved, callerPc);
+    ssize_t ret;
+    {
+        SeccompHook::ScopedTrustedGate gate;
+        ret = orig_readlinkat_chk(dirfd, effective, buf, len, buflen);
+    }
     const char *checkPath = !resolved.empty() ? resolved.c_str() : pathname;
     return reverseMapReadlinkBuf(checkPath, ret, buf, len);
 }
@@ -696,14 +913,24 @@ int new_chdir(const char *pathname) {
 }
 
 DIR *new_opendir(const char *name) {
-    if (isBlockedPath(name)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(name, AT_FDCWD, callerPc)) {
         return nullptr;
     }
     std::string scratch;
-    const char *effective = redirectAbsOrPass(name, scratch);
-    DIR *d = orig_opendir(effective);
+    const char *effective = redirectAbsOrPass(name, scratch, callerPc);
+    DIR *d;
+    {
+        SeccompHook::ScopedTrustedGate gate;
+        d = orig_opendir(effective);
+    }
     if (d && isProcRootDirPath(effective)) {
         trackProcDir(d);
+        if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+            SfiAudit::recordEvent(
+                    SfiLayer::kPlt, SfiCategory::kProcEnum, SfiAction::kSpoofed,
+                    SfiSeverity::kProbe, callerPc, -1, 0, 0, effective, "opendir_proc");
+        }
     }
     return d;
 }
@@ -777,49 +1004,100 @@ int filterProcScandirList(const char *dirPath, DirentT ***namelist, int ret) {
 int new_scandir(const char *dirp, struct dirent ***namelist,
                 int (*filter)(const struct dirent *),
                 int (*compar)(const struct dirent **, const struct dirent **)) {
-    if (isBlockedPath(dirp)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(dirp, AT_FDCWD, callerPc)) {
         return -1;
     }
     std::string scratch;
-    const char *effective = redirectAbsOrPass(dirp, scratch);
-    int ret = orig_scandir(effective, namelist, filter, compar);
+    const char *effective = redirectAbsOrPass(dirp, scratch, callerPc);
+    int ret;
+    {
+        SeccompHook::ScopedTrustedGate gate;
+        ret = orig_scandir(effective, namelist, filter, compar);
+    }
     return filterProcScandirList(effective, namelist, ret);
 }
 
 int new_scandir64(const char *dirp, struct dirent64 ***namelist,
                   int (*filter)(const struct dirent64 *),
                   int (*compar)(const struct dirent64 **, const struct dirent64 **)) {
-    if (isBlockedPath(dirp)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(dirp, AT_FDCWD, callerPc)) {
         return -1;
     }
     std::string scratch;
-    const char *effective = redirectAbsOrPass(dirp, scratch);
-    int ret = orig_scandir64(effective, namelist, filter, compar);
+    const char *effective = redirectAbsOrPass(dirp, scratch, callerPc);
+    int ret;
+    {
+        SeccompHook::ScopedTrustedGate gate;
+        ret = orig_scandir64(effective, namelist, filter, compar);
+    }
     return filterProcScandirList(effective, namelist, ret);
 }
 
 int new_statfs(const char *path, struct statfs *buf) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(path, AT_FDCWD, callerPc)) {
+        return -1;
+    }
     std::string scratch;
-    return orig_statfs(redirectAbsOrPass(path, scratch), buf);
+    const char *effective = redirectAbsOrPass(path, scratch, callerPc);
+    if (SfiAudit::isEnabled() && path != nullptr && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt, SfiCategory::kStatfsProbe,
+                effective != path ? SfiAction::kSpoofed : SfiAction::kAllowed,
+                SfiSeverity::kProbe, callerPc, -1, 0, 0, path, "statfs_probe");
+    }
+    SeccompHook::ScopedTrustedGate gate;
+    return orig_statfs ? orig_statfs(effective, buf) : -1;
 }
 
 int new_statfs64(const char *path, struct statfs64 *buf) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(path, AT_FDCWD, callerPc)) {
+        return -1;
+    }
     std::string scratch;
-    return orig_statfs64(redirectAbsOrPass(path, scratch), buf);
+    const char *effective = redirectAbsOrPass(path, scratch, callerPc);
+    if (SfiAudit::isEnabled() && path != nullptr && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt, SfiCategory::kStatfsProbe,
+                effective != path ? SfiAction::kSpoofed : SfiAction::kAllowed,
+                SfiSeverity::kProbe, callerPc, -1, 0, 0, path, "statfs_probe");
+    }
+    SeccompHook::ScopedTrustedGate gate;
+    return orig_statfs64 ? orig_statfs64(effective, buf) : -1;
 }
 
 int new_statvfs(const char *path, struct statvfs *buf) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(path, AT_FDCWD, callerPc)) {
+        return -1;
+    }
     std::string scratch;
-    return orig_statvfs(redirectAbsOrPass(path, scratch), buf);
+    const char *effective = redirectAbsOrPass(path, scratch, callerPc);
+    if (SfiAudit::isEnabled() && path != nullptr && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt, SfiCategory::kStatfsProbe,
+                effective != path ? SfiAction::kSpoofed : SfiAction::kAllowed,
+                SfiSeverity::kProbe, callerPc, -1, 0, 0, path, "statvfs_probe");
+    }
+    SeccompHook::ScopedTrustedGate gate;
+    return orig_statvfs ? orig_statvfs(effective, buf) : -1;
 }
 
 char *new_realpath(const char *path, char *resolved_path) {
-    if (isBlockedPath(path)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(path, AT_FDCWD, callerPc)) {
         return nullptr;
     }
     std::string scratch;
-    const char *effective = redirectAbsOrPass(path, scratch);
-    char *res = orig_realpath(effective, resolved_path);
+    const char *effective = redirectAbsOrPass(path, scratch, callerPc);
+    char *res;
+    {
+        SeccompHook::ScopedTrustedGate gate;
+        res = orig_realpath(effective, resolved_path);
+    }
     if (res != nullptr && path != nullptr && !t_in_hook) {
         HookGuard guard;
         std::string revScratch;
@@ -889,28 +1167,309 @@ int new_getresuid(uid_t *ruid, uid_t *euid, uid_t *suid) {
     return ret;
 }
 
+pid_t new_getppid(void) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt, SfiCategory::kProcessParent, SfiAction::kAllowed,
+                SfiSeverity::kProbe, callerPc, -1, 0, 0, "getppid", "getppid_probe");
+    }
+    SeccompHook::ScopedTrustedGate gate;
+    return orig_getppid ? orig_getppid() : static_cast<pid_t>(RawSyscall::syscall6(__NR_getppid));
+}
+
+ssize_t new_getxattr(const char *path, const char *name, void *value, size_t size) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(path, AT_FDCWD, callerPc)) {
+        return -1;
+    }
+    std::string scratch;
+    const char *effective = redirectAbsOrPass(path, scratch, callerPc);
+    if (SfiAudit::isEnabled() && name != nullptr && !SfiAudit::isCallerSystemOrHost(callerPc)
+            && strncmp(name, "security.", 9) == 0) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt, SfiCategory::kSelinuxAttr, SfiAction::kAllowed,
+                SfiSeverity::kProbe, callerPc, -1, 0, 0, path ? path : name, "getxattr_security");
+    }
+    SeccompHook::ScopedTrustedGate gate;
+    return orig_getxattr ? orig_getxattr(effective, name, value, size) : -1;
+}
+
+ssize_t new_lgetxattr(const char *path, const char *name, void *value, size_t size) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(path, AT_FDCWD, callerPc)) {
+        return -1;
+    }
+    std::string scratch;
+    const char *effective = redirectAbsOrPass(path, scratch, callerPc);
+    if (SfiAudit::isEnabled() && name != nullptr && !SfiAudit::isCallerSystemOrHost(callerPc)
+            && strncmp(name, "security.", 9) == 0) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt, SfiCategory::kSelinuxAttr, SfiAction::kAllowed,
+                SfiSeverity::kProbe, callerPc, -1, 0, 0, path ? path : name, "getxattr_security");
+    }
+    SeccompHook::ScopedTrustedGate gate;
+    return orig_lgetxattr ? orig_lgetxattr(effective, name, value, size) : -1;
+}
+
+ssize_t new_fgetxattr(int fd, const char *name, void *value, size_t size) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (SfiAudit::isEnabled() && name != nullptr && !SfiAudit::isCallerSystemOrHost(callerPc)
+            && strncmp(name, "security.", 9) == 0) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt, SfiCategory::kSelinuxAttr, SfiAction::kAllowed,
+                SfiSeverity::kProbe, callerPc, -1, 0, 0, name, "fgetxattr_security");
+    }
+    SeccompHook::ScopedTrustedGate gate;
+    return orig_fgetxattr ? orig_fgetxattr(fd, name, value, size) : -1;
+}
+
+int new_system_property_get(const char *name, char *value) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (SfiAudit::isEnabled() && name != nullptr && !SfiAudit::isCallerSystemOrHost(callerPc)
+            && isSensitivePropName(name)) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt, SfiCategory::kPropQuery, SfiAction::kAllowed,
+                SfiSeverity::kProbe, callerPc, -1, 0, 0, name, "prop_get");
+    }
+    return orig_system_property_get ? orig_system_property_get(name, value) : 0;
+}
+
+const prop_info *new_system_property_find(const char *name) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (SfiAudit::isEnabled() && name != nullptr && !SfiAudit::isCallerSystemOrHost(callerPc)
+            && isSensitivePropName(name)) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt, SfiCategory::kPropQuery, SfiAction::kAllowed,
+                SfiSeverity::kProbe, callerPc, -1, 0, 0, name, "prop_find");
+    }
+    return orig_system_property_find ? orig_system_property_find(name) : nullptr;
+}
+
 int new_mincore(void *addr, size_t length, unsigned char *vec) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     if (IO::overlapsHiddenRange(reinterpret_cast<uintptr_t>(addr), length)) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt, SfiCategory::kMemProbeSyscall, SfiAction::kBlocked,
+                SfiSeverity::kRawMemFault, callerPc, -1,
+                reinterpret_cast<uintptr_t>(addr), length, "mincore", "overlaps_hidden");
         errno = ENOMEM;
         return -1;
     }
+    if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt, SfiCategory::kMemProbeSyscall, SfiAction::kAllowed,
+                SfiSeverity::kProbe, callerPc, -1,
+                reinterpret_cast<uintptr_t>(addr), length, "mincore", "mem_probe");
+    }
+    SeccompHook::ScopedTrustedGate gate;
     return orig_mincore ? orig_mincore(addr, length, vec) : -1;
+}
+
+int new_msync(void *addr, size_t length, int flags) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (IO::overlapsHiddenRange(reinterpret_cast<uintptr_t>(addr), length)) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt, SfiCategory::kMemProbeSyscall, SfiAction::kBlocked,
+                SfiSeverity::kRawMemFault, callerPc, -1,
+                reinterpret_cast<uintptr_t>(addr), length, "msync", "overlaps_hidden");
+        errno = ENOMEM;
+        return -1;
+    }
+    if (SfiAudit::isEnabled() && addr != nullptr && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt, SfiCategory::kMemProbeSyscall, SfiAction::kAllowed,
+                SfiSeverity::kProbe, callerPc, -1,
+                reinterpret_cast<uintptr_t>(addr), length, "msync", "mem_probe");
+    }
+    SeccompHook::ScopedTrustedGate gate;
+    return orig_msync ? orig_msync(addr, length, flags) : -1;
+}
+
+int new_madvise(void *addr, size_t length, int advice) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (IO::overlapsHiddenRange(reinterpret_cast<uintptr_t>(addr), length)) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt, SfiCategory::kMemProbeSyscall, SfiAction::kBlocked,
+                SfiSeverity::kRawMemFault, callerPc, -1,
+                reinterpret_cast<uintptr_t>(addr), length, "madvise", "overlaps_hidden");
+        errno = ENOMEM;
+        return -1;
+    }
+    if (SfiAudit::isEnabled() && addr != nullptr && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt, SfiCategory::kMemProbeSyscall, SfiAction::kAllowed,
+                SfiSeverity::kProbe, callerPc, -1,
+                reinterpret_cast<uintptr_t>(addr), length, "madvise", "mem_probe");
+    }
+    SeccompHook::ScopedTrustedGate gate;
+    return orig_madvise ? orig_madvise(addr, length, advice) : -1;
+}
+
+int new_mlock(const void *addr, size_t len) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (IO::overlapsHiddenRange(reinterpret_cast<uintptr_t>(addr), len)) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt, SfiCategory::kMemProbeSyscall, SfiAction::kBlocked,
+                SfiSeverity::kRawMemFault, callerPc, -1,
+                reinterpret_cast<uintptr_t>(addr), len, "mlock", "overlaps_hidden");
+        errno = ENOMEM;
+        return -1;
+    }
+    if (SfiAudit::isEnabled() && addr != nullptr && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt, SfiCategory::kMemProbeSyscall, SfiAction::kAllowed,
+                SfiSeverity::kProbe, callerPc, -1,
+                reinterpret_cast<uintptr_t>(addr), len, "mlock", "mem_probe");
+    }
+    SeccompHook::ScopedTrustedGate gate;
+    return orig_mlock ? orig_mlock(addr, len) : -1;
 }
 
 ssize_t new_process_vm_readv(pid_t pid, const struct iovec *local_iov, unsigned long liovcnt,
                              const struct iovec *remote_iov, unsigned long riovcnt, unsigned long flags) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     bool selfTarget = (pid == getpid() || pid == static_cast<pid_t>(RawSyscall::syscall6(__NR_gettid)));
     if (selfTarget && remote_iov != nullptr && riovcnt > 0 && riovcnt <= 1024) {
         for (unsigned long i = 0; i < riovcnt; ++i) {
-            if (IO::overlapsHiddenRange(reinterpret_cast<uintptr_t>(remote_iov[i].iov_base), remote_iov[i].iov_len)) {
+            uintptr_t rAddr = reinterpret_cast<uintptr_t>(remote_iov[i].iov_base);
+            size_t rLen = remote_iov[i].iov_len;
+            if (IO::overlapsHiddenRange(rAddr, rLen)) {
+                SfiAudit::recordEvent(
+                        SfiLayer::kPlt, SfiCategory::kMemProbeSyscall, SfiAction::kBlocked,
+                        SfiSeverity::kRawMemFault, callerPc, -1,
+                        rAddr, rLen, "process_vm_readv", "overlaps_hidden");
                 errno = EFAULT;
                 return -1;
             }
         }
     }
+    if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt, SfiCategory::kMemProbeSyscall, SfiAction::kAllowed,
+                SfiSeverity::kProbe, callerPc, -1, 0, 0, "process_vm_readv", "mem_probe");
+    }
+    SeccompHook::ScopedTrustedGate gate;
     return orig_process_vm_readv
            ? orig_process_vm_readv(pid, local_iov, liovcnt, remote_iov, riovcnt, flags)
            : -1;
+}
+
+bool isSensitiveSyscallNr(long nr) {
+    switch (nr) {
+        case __NR_openat:
+#ifdef __NR_openat2
+        case __NR_openat2:
+#endif
+        case __NR_faccessat:
+#ifdef __NR_faccessat2
+        case __NR_faccessat2:
+#endif
+#if defined(__NR_newfstatat)
+        case __NR_newfstatat:
+#elif defined(__NR_fstatat64)
+        case __NR_fstatat64:
+#endif
+#ifdef __NR_statx
+        case __NR_statx:
+#endif
+        case __NR_readlinkat:
+        case __NR_mincore:
+        case __NR_msync:
+        case __NR_madvise:
+        case __NR_mlock:
+        case __NR_process_vm_readv:
+        case __NR_rt_sigaction:
+        case __NR_getdents64:
+        case __NR_prctl:
+        case __NR_pread64:
+#ifdef __NR_getppid
+        case __NR_getppid:
+#endif
+#ifdef __NR_getxattr
+        case __NR_getxattr:
+#endif
+#ifdef __NR_lgetxattr
+        case __NR_lgetxattr:
+#endif
+#ifdef __NR_fgetxattr
+        case __NR_fgetxattr:
+#endif
+#ifdef __NR_statfs
+        case __NR_statfs:
+#endif
+#ifdef __NR_statfs64
+        case __NR_statfs64:
+#endif
+#ifdef __NR_getuid
+        case __NR_getuid:
+#endif
+#ifdef __NR_geteuid
+        case __NR_geteuid:
+#endif
+#ifdef __NR_getuid32
+        case __NR_getuid32:
+#endif
+#ifdef __NR_geteuid32
+        case __NR_geteuid32:
+#endif
+#ifdef __NR_getresuid
+        case __NR_getresuid:
+#endif
+#ifdef __NR_getresuid32
+        case __NR_getresuid32:
+#endif
+            return true;
+        default:
+            return false;
+    }
+}
+
+long new_syscall(long number, ...) {
+    va_list args;
+    va_start(args, number);
+    long a0 = va_arg(args, long);
+    long a1 = va_arg(args, long);
+    long a2 = va_arg(args, long);
+    long a3 = va_arg(args, long);
+    long a4 = va_arg(args, long);
+    long a5 = va_arg(args, long);
+    va_end(args);
+
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    bool writeProbe = (number == __NR_write && SfiAudit::isEnabled() && a2 > 0
+            && IO::overlapsHiddenRange(static_cast<uintptr_t>(a1), static_cast<size_t>(a2)));
+    if (!t_in_hook && !SfiAudit::isCallerHost(callerPc) && (isSensitiveSyscallNr(number) || writeProbe)) {
+        HookGuard guard;
+        if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+            SfiAudit::recordEvent(
+                    SfiLayer::kPltSyscall,
+                    SfiCategory::kHookBypass,
+                    SfiAction::kIntercepted,
+                    SfiSeverity::kBypass,
+                    callerPc,
+                    number,
+                    0,
+                    0,
+                    "libc_syscall",
+                    "libc_syscall_bypass");
+        }
+        long ret = SeccompHook::dispatchSyscall(number, a0, a1, a2, a3, a4, a5, callerPc, SfiLayer::kPltSyscall);
+        if (ret < 0 && ret >= -4095) {
+            errno = static_cast<int>(-ret);
+            return -1;
+        }
+        return ret;
+    }
+    if (orig_syscall) {
+        return orig_syscall(number, a0, a1, a2, a3, a4, a5);
+    }
+    long ret = RawSyscall::syscall6(number, a0, a1, a2, a3, a4, a5);
+    if (ret < 0 && ret >= -4095) {
+        errno = static_cast<int>(-ret);
+        return -1;
+    }
+    return ret;
 }
 
 } // namespace
@@ -982,8 +1541,18 @@ void FileSystemHook::init() {
     reg("getuid", (void *) new_getuid, &orig_getuid);
     reg("geteuid", (void *) new_geteuid, &orig_geteuid);
     reg("getresuid", (void *) new_getresuid, &orig_getresuid);
+    reg("getppid", (void *) new_getppid, &orig_getppid);
+    reg("getxattr", (void *) new_getxattr, &orig_getxattr);
+    reg("lgetxattr", (void *) new_lgetxattr, &orig_lgetxattr);
+    reg("fgetxattr", (void *) new_fgetxattr, &orig_fgetxattr);
+    reg("__system_property_get", (void *) new_system_property_get, &orig_system_property_get);
+    reg("__system_property_find", (void *) new_system_property_find, &orig_system_property_find);
     reg("mincore", (void *) new_mincore, &orig_mincore);
+    reg("msync", (void *) new_msync, &orig_msync);
+    reg("madvise", (void *) new_madvise, &orig_madvise);
+    reg("mlock", (void *) new_mlock, &orig_mlock);
     reg("process_vm_readv", (void *) new_process_vm_readv, &orig_process_vm_readv);
+    reg("syscall", (void *) new_syscall, &orig_syscall);
 
     ALOGD("FileSystemHook: Registered %d libc PLT hooks", count);
 }

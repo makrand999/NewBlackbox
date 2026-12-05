@@ -212,11 +212,47 @@ Existing app data remains in its regular virtual profile when the lease ends. Ex
 
 ### Diagnose a launch inside BlackBox
 
+`launch` reports `launch_dispatch_failed` for a refused foreground dispatch and
+`headless_launch_failed` for a refused private-display dispatch. When Android
+returns a start result, the error includes it as `start_result`.
+`launch_window_timeout` means dispatch completed but a guest window could not
+be confirmed before the deadline. A confirmed window result includes
+`activity_resumed`. When `wait_for_window` is false and no rejection text is
+configured, foreground dispatch can return immediately with `window_confirmed: false`.
+
+Set `environment_rejection_text` to the app's exact expected rejection message
+in the `launch` arguments. Launch then waits for a window and checks its visible
+UI text, or a documented rejection code displayed as that text. A match records
+`environment_rejected` with the message, activity, and window ID in the operation's
+`error.evidence`. The check observes the first eligible window and follows the
+same secure-window restrictions as UI inspection. Use a separate `wait_for`
+after launch to look for dialogs that appear later.
+For coverage of an app that explicitly rejects virtualization, install and run
+that case directly on a supported physical device.
+
 With an app selected in the lease, run `inspect_guest` through the MCP `run_command` tool. It reports source APK readability, recorded splits, native ABIs, launch activity, live virtual processes, window status, and counts of OBB files and extracted native libraries. The APK scan reads the ZIP directory and returns a bounded set of library names. A null ABI match means the visible archives either contain no native libraries or could not all be inspected. A zero split count means the virtual package records no splits.
 
 For a startup failure, compare the pre-launch and post-launch `inspect_guest` results, then call `get_logs` for lifecycle events, crash summaries, and recent guest-scoped warnings. Use `sample_guest_threads` to sample Java stacks on a live guest process even when its activity is unfocused or the UI thread is slow. Use `get_ui_tree` or `screenshot` once an eligible guest window is focused. Android keeps system-wide logs, unrestricted native debugging and device administration behind its own permissions.
 
 Run `get_guest_launch_trace` to see which stages completed between app binding and the first activity pre-draw. A pre-draw event means Android reached the view traversal before drawing. Game rendering may still be stalled. Use the broker events and `get_logs` when the guest exits before its in-process timeline can be read. For an ANR, `get_logs` includes the Android exit description and `latest_anr.main_thread` when Android makes the trace available to BlackBox.
+
+### Manage test hooks
+
+In the **Test Runner**, open **Test hooks** after an APK is installed in a test
+lease. The sheet shows whether mock location and offline mode loaded in the
+current guest processes. Each switch sets the state for the next fresh launch.
+Pausing mock location retains its coordinates. **Restart app now** stops and
+relaunches the guest to apply the saved state immediately. **Stop app**
+leaves the guest closed and preserves its settings.
+
+Agents use `list_test_hooks` to read `next_launch`, `processes`, and the current
+`scope`. Pass that scope to `set_test_hook` with the hook ID
+(`mock_location` or `offline`) and `enabled`. When first enabling mock location,
+also provide a `location` object with `latitude` and `longitude`.
+`restart_test_guest` and `stop_test_guest` accept the same scope. A changed target requires a fresh
+list. Overrides apply to their package in the current test lease and expire
+with the lease. Explicit overrides take precedence over the equivalent
+`configure_plugins` settings.
 
 Use `list_guest_files` and `read_guest_file` with `obb`, `external_files`, or `files` scopes of the app selected in the lease. The bridge takes relative paths, skips symbolic and hard links, and reads only regular files. Read results can be retained in the test run history. The directory result includes `scan_complete` when a scan encounters its time or entry limit.
 

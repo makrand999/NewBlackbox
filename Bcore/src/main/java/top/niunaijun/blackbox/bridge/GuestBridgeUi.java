@@ -54,6 +54,7 @@ import java.util.concurrent.TimeUnit;
 
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.app.BActivityThread;
+import top.niunaijun.blackbox.core.NativeCore;
 
 public final class GuestBridgeUi {
     private static final int MAX_NODES = 1000;
@@ -69,10 +70,13 @@ public final class GuestBridgeUi {
 
     // A visible secondary-display activity can be paused while another display owns focus.
     private static WeakReference<Activity> headlessActivity = new WeakReference<>(null);
+    private static long headlessStartedAt;
+    private static long resumedAt;
 
     public static void started(Activity activity) {
         if (BActivityThread.getAppConfig() != null && BActivityThread.getAppConfig().testDisplayId != Display.INVALID_DISPLAY) {
             headlessActivity = new WeakReference<>(activity);
+            headlessStartedAt = SystemClock.elapsedRealtimeNanos();
         }
     }
 
@@ -137,6 +141,7 @@ public final class GuestBridgeUi {
         clearTraceListeners();
         started(activity);
         resumed = new WeakReference<>(activity);
+        resumedAt = SystemClock.elapsedRealtimeNanos();
         View decor = activity.getWindow() == null ? null : activity.getWindow().peekDecorView();
         rotateWindowIfNeeded(decor);
         observeFirstFrame(activity);
@@ -236,6 +241,15 @@ public final class GuestBridgeUi {
     public static Bundle execute(Bundle request) {
         if (BActivityThread.getAppConfig() == null) return error("unsupported");
         String command = request.getString("command");
+        if ("get_test_hook_state".equals(command)) {
+            if (!BridgePolicy.isTestUser(BActivityThread.getUserId())) return error("unsupported");
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(GuestBridgePlugins.testHookState());
+            } catch (org.json.JSONException unavailable) {
+                return error("unsupported");
+            }
+        }
         if ("get_guest_launch_trace".equals(command)) {
             if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
             try {
@@ -254,6 +268,229 @@ public final class GuestBridgeUi {
                 return GuestBridgePlugins.getNetworkLogs(new JSONObject(request.getString("args", "{}")));
             } catch (Exception unavailable) {
                 return error("unsupported");
+            }
+        }
+        if ("sfi_audit_info".equals(command)) {
+            try {
+                return value(new JSONObject()
+                        .put("enabled", NativeCore.isSfiAuditEnabled())
+                        .put("tripwireAddress", NativeCore.getSfiTripwireAddress()));
+            } catch (Exception unavailable) {
+                return error("unsupported");
+            }
+        }
+        if ("sfi_audit_reset".equals(command)) {
+            try {
+                NativeCore.resetSfiAudit();
+                return value(new JSONObject().put("ok", true));
+            } catch (Exception unavailable) {
+                return error("unsupported");
+            }
+        }
+        if ("sfi_audit_dump".equals(command)) {
+            try {
+                String reportJson = NativeCore.dumpSfiAuditReport();
+                return value(new JSONObject(reportJson != null ? reportJson : "{}"));
+            } catch (Exception unavailable) {
+                return error("unsupported");
+            }
+        }
+        if ("scripts_reload".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptRuntime.reload());
+            } catch (Exception unavailable) {
+                return error("unsupported");
+            }
+        }
+        if ("get_script_state".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptRuntime.buildStatusJson());
+            } catch (Exception unavailable) {
+                return error("unsupported");
+            }
+        }
+        if ("inspect_guest_ui".equals(command)) {
+            long deadline = request.getLong("deadline");
+            if (SystemClock.elapsedRealtime() >= deadline) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptInspector.inspectUi(
+                        new JSONObject(request.getString("args", "{}")), deadline));
+            } catch (Exception e) {
+                return error("inspect_failed: " + e.getMessage());
+            }
+        }
+        if ("inspect_guest_classes".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptInspector.inspectClasses(
+                        new JSONObject(request.getString("args", "{}"))));
+            } catch (Exception e) {
+                return error("inspect_failed: " + e.getMessage());
+            }
+        }
+        if ("inspect_guest_libs".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptInspector.inspectLibs(
+                        new JSONObject(request.getString("args", "{}"))));
+            } catch (Exception e) {
+                return error("inspect_failed: " + e.getMessage());
+            }
+        }
+        if ("inspect_guest_prefs".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptInspector.inspectPrefs(
+                        new JSONObject(request.getString("args", "{}"))));
+            } catch (Exception e) {
+                return error("inspect_failed: " + e.getMessage());
+            }
+        }
+        if ("inspect_guest_instances".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptInspector.inspectInstances(
+                        new JSONObject(request.getString("args", "{}"))));
+            } catch (Exception e) {
+                return error("inspect_failed: " + e.getMessage());
+            }
+        }
+        if ("invoke_guest_method".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptInspector.invokeMethod(
+                        new JSONObject(request.getString("args", "{}"))));
+            } catch (Exception e) {
+                return error("invoke_failed: " + e.getMessage());
+            }
+        }
+        if ("inspect_guest_databases".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptInspector.inspectDatabases(
+                        new JSONObject(request.getString("args", "{}"))));
+            } catch (Exception e) {
+                return error("inspect_failed: " + e.getMessage());
+            }
+        }
+        if ("memory_maps".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptInspector.memoryMaps(
+                        new JSONObject(request.getString("args", "{}"))));
+            } catch (Exception e) {
+                return error("memory_failed: " + e.getMessage());
+            }
+        }
+        if ("memory_scan".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptInspector.memoryScan(
+                        new JSONObject(request.getString("args", "{}"))));
+            } catch (Exception e) {
+                return error("memory_failed: " + e.getMessage());
+            }
+        }
+        if ("memory_read_bytes".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptInspector.memoryRead(
+                        new JSONObject(request.getString("args", "{}"))));
+            } catch (Exception e) {
+                return error("memory_failed: " + e.getMessage());
+            }
+        }
+        if ("memory_write_bytes".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptInspector.memoryWrite(
+                        new JSONObject(request.getString("args", "{}"))));
+            } catch (Exception e) {
+                return error("memory_failed: " + e.getMessage());
+            }
+        }
+        if ("memory_pointer_chain".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptInspector.memoryPointerChain(
+                        new JSONObject(request.getString("args", "{}"))));
+            } catch (Exception e) {
+                return error("memory_failed: " + e.getMessage());
+            }
+        }
+        if ("memory_freeze".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptInspector.memoryFreeze(
+                        new JSONObject(request.getString("args", "{}"))));
+            } catch (Exception e) {
+                return error("memory_failed: " + e.getMessage());
+            }
+        }
+        if ("native_patch".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptInspector.nativePatch(
+                        new JSONObject(request.getString("args", "{}"))));
+            } catch (Exception e) {
+                return error("patch_failed: " + e.getMessage());
+            }
+        }
+        if ("get_native_trace".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                JSONObject a = new JSONObject(request.getString("args", "{}"));
+                return value(new JSONObject(NativeCore.getNativeHookTrace(
+                        a.optInt("limit", 50), a.optBoolean("clear", false))));
+            } catch (Exception e) {
+                return error("trace_failed: " + e.getMessage());
+            }
+        }
+        if ("get_ssl_logs".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                JSONObject a = new JSONObject(request.getString("args", "{}"));
+                return value(new JSONObject(NativeCore.getNativeSslTrace(
+                        a.optInt("limit", 50), a.optBoolean("clear", false))));
+            } catch (Exception e) {
+                return error("ssl_failed: " + e.getMessage());
+            }
+        }
+        if ("trace_start".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptTrace.start(
+                        new JSONObject(request.getString("args", "{}"))));
+            } catch (Exception e) {
+                return error("trace_failed: " + e.getMessage());
+            }
+        }
+        if ("trace_stop".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptTrace.stop());
+            } catch (Exception e) {
+                return error("trace_failed: " + e.getMessage());
+            }
+        }
+        if ("trace_read".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptTrace.read(
+                        new JSONObject(request.getString("args", "{}"))));
+            } catch (Exception e) {
+                return error("trace_failed: " + e.getMessage());
+            }
+        }
+        if ("eval_script".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptRuntime.evalScript(
+                        new JSONObject(request.getString("args", "{}"))));
+            } catch (Exception e) {
+                return error("eval_failed: " + e.getMessage());
             }
         }
         CompletableFuture<Bundle> result = new CompletableFuture<>();
@@ -399,9 +636,28 @@ public final class GuestBridgeUi {
         String wType = windowType(activity, root);
         int windowCount = Math.max(1, windows.size());
 
-        if ("status".equals(command)) {
+        if ("status".equals(command) || "launch_status".equals(command)) {
+            boolean isResumed = resumed.get() == activity;
+            if ((headless ? headlessStartedAt : resumedAt) < args.optLong("launch_after_ns")) {
+                result.complete(error("no_active_window"));
+                return;
+            }
+            String rejectionText = args.optString("environment_rejection_text", "");
+            if (!rejectionText.isEmpty() && !isSecure(activity, root)) {
+                tree(root, activityName, wType, windowCount, null);
+                for (BridgeUiSelector.NodeMeta node : currentNodes) {
+                    if (node.visible && rejectionText.equals(node.text)) {
+                        result.complete(error("environment_rejected", new JSONObject()
+                                .put("message", node.text)
+                                .put("activity_name", activityName)
+                                .put("window_id", windowId)));
+                        return;
+                    }
+                }
+            }
             result.complete(value(new JSONObject().put("window_id", windowId)
                     .put("activity_name", activityName)
+                    .put("activity_resumed", isResumed)
                     .put("window_type", wType)
                     .put("display_id", root.getDisplay() == null ? Display.INVALID_DISPLAY : root.getDisplay().getDisplayId())
                     .put("window_count", windowCount)
@@ -1423,6 +1679,12 @@ public final class GuestBridgeUi {
     static Bundle error(String reason) {
         Bundle bundle = new Bundle();
         bundle.putString("error", reason);
+        return bundle;
+    }
+
+    static Bundle error(String reason, JSONObject details) {
+        Bundle bundle = error(reason);
+        bundle.putString("error_details", details.toString());
         return bundle;
     }
 }

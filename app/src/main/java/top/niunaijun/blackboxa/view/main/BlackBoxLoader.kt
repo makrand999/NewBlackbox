@@ -21,6 +21,7 @@ class BlackBoxLoader {
     private var mShowShortcutPermissionDialog by AppSharedPreferenceDelegate(App.getContext(), true)
 
     private var mDisableFlagSecure by AppSharedPreferenceDelegate(App.getContext(), false)
+    private var mSfiAuditEnable by AppSharedPreferenceDelegate(App.getContext(), false)
 
     fun hideRoot(): Boolean {
         return try {
@@ -53,6 +54,23 @@ class BlackBoxLoader {
             this.mDisableFlagSecure = disable
         } catch (e: Exception) {
             Log.e(TAG, "Error setting disableFlagSecure: ${e.message}")
+        }
+    }
+
+    fun sfiAuditEnable(): Boolean {
+        return try {
+            mSfiAuditEnable
+        } catch (e: Exception) {
+            Log.e(TAG, "Error getting sfiAuditEnable: ${e.message}")
+            false
+        }
+    }
+
+    fun invalidSfiAuditEnable(enable: Boolean) {
+        try {
+            this.mSfiAuditEnable = enable
+        } catch (e: Exception) {
+            Log.e(TAG, "Error setting sfiAuditEnable: ${e.message}")
         }
     }
 
@@ -238,6 +256,15 @@ class BlackBoxLoader {
                                         mDisableFlagSecure
                                     } catch (e: Exception) {
                                         Log.e(TAG, "Error checking disableFlagSecure: ${e.message}")
+                                        false
+                                    }
+                                }
+
+                                override fun isSfiAuditEnabled(): Boolean {
+                                    return try {
+                                        mSfiAuditEnable
+                                    } catch (e: Exception) {
+                                        Log.e(TAG, "Error checking sfiAuditEnable: ${e.message}")
                                         false
                                     }
                                 }

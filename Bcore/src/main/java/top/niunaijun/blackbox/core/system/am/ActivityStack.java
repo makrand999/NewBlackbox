@@ -30,8 +30,10 @@ import java.util.Set;
 import java.util.UUID;
 
 import black.android.app.BRActivityManagerNative;
+import black.android.app.BRActivityTaskManager;
 import black.android.app.BRIActivityManager;
-import black.android.app.BRIActivityManagerR;
+import black.android.app.BRIActivityTaskManagerQ;
+import black.android.app.BRIActivityTaskManagerR;
 import black.com.android.internal.BRRstyleable;
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.core.system.BProcessManagerService;
@@ -65,7 +67,7 @@ public class ActivityStack {
                 case LAUNCH_TIME_OUT:
                     ActivityRecord record = (ActivityRecord) msg.obj;
                     if (record != null) {
-                        mLaunchingActivities.remove(record);
+                        clearLaunchingActivity(record);
                     }
                     break;
                 default:
@@ -113,7 +115,8 @@ public class ActivityStack {
             throw new IllegalArgumentException("intents are length different than resolvedTypes");
         }
         for (int i = 0; i < intents.length; i++) {
-            startActivityLocked(userId, intents[i], resolvedTypes[i], resultTo, null, -1, 0, options);
+            int result = startActivityLocked(userId, intents[i], resolvedTypes[i], resultTo, null, -1, 0, options);
+            if (!ActivityManagerCompat.isStartResultSuccessful(result)) return result;
         }
         return 0;
     }
@@ -125,7 +128,7 @@ public class ActivityStack {
 
         ResolveInfo resolveInfo = BPackageManagerService.get().resolveActivity(intent, GET_ACTIVITIES, resolvedType, userId);
         if (resolveInfo == null || resolveInfo.activityInfo == null) {
-            return 0;
+            return ActivityManagerCompat.START_INTENT_NOT_RESOLVED;
         }
         Log.d(TAG, "startActivityLocked : " + resolveInfo.activityInfo);
         ActivityInfo activityInfo = resolveInfo.activityInfo;
@@ -167,6 +170,15 @@ public class ActivityStack {
         if (taskRecord == null || taskRecord.needNewTask()) {
             return startActivityInNewTaskLocked(userId, intent, activityInfo, resultTo, launchModeFlags, options);
         }
+        if (clearTask && newTask) {
+            synchronized (taskRecord.activities) {
+                for (ActivityRecord activity : taskRecord.activities) {
+                    activity.finished = true;
+                }
+            }
+            finishAllActivity(userId);
+            return startActivityInNewTaskLocked(userId, intent, activityInfo, null, launchModeFlags, options);
+        }
         
         if (testDisplayId != Display.INVALID_DISPLAY) {
             mAms.moveTaskToFront(taskRecord.id, 0, options);
@@ -184,7 +196,7 @@ public class ActivityStack {
                 && taskRecord.rootIntent.getFlags() == intent.getFlags();
 
         if (startTaskToFront)
-            return 0;
+            return ActivityManagerCompat.START_TASK_TO_FRONT;
 
         ActivityRecord topActivityRecord = taskRecord.getTopActivityRecord();
         ActivityRecord targetActivityRecord = findActivityRecordByComponentName(userId, ComponentUtils.toComponentName(activityInfo));
@@ -257,18 +269,11 @@ public class ActivityStack {
         }
 
         
-        if (clearTask && newTask) {
-            for (ActivityRecord activity : taskRecord.activities) {
-                activity.finished = true;
-            }
-            finishAllActivity(userId);
-        }
         
 
         if (newIntentRecord != null) {
             
-            deliverNewIntentLocked(newIntentRecord, intent);
-            return 0;
+            return deliverNewIntentLocked(newIntentRecord, intent);
         } else if (ignore) {
             return 0;
         }
@@ -288,11 +293,13 @@ public class ActivityStack {
                 resolvedType, resultTo, resultWho, requestCode, flags, options, userId, topActivityRecord, activityInfo, launchModeFlags);
     }
 
-    private void deliverNewIntentLocked(ActivityRecord activityRecord, Intent intent) {
+    private int deliverNewIntentLocked(ActivityRecord activityRecord, Intent intent) {
         try {
             activityRecord.processRecord.bActivityThread.handleNewIntent(activityRecord.token, intent);
+            return ActivityManagerCompat.START_DELIVERED_TO_TOP;
         } catch (RemoteException e) {
             e.printStackTrace();
+            return ActivityManagerCompat.START_CANCELED;
         }
     }
 
@@ -309,22 +316,27 @@ public class ActivityStack {
     private int startActivityInNewTaskLocked(int userId, Intent intent, ActivityInfo
             activityInfo, IBinder resultTo, int launchMode, Bundle options) {
         ActivityRecord record = newActivityRecord(intent, activityInfo, resultTo, userId);
-        Intent shadow = startActivityProcess(userId, intent, activityInfo, record);
+        boolean dispatched = false;
+        try {
+            Intent shadow = startActivityProcess(userId, intent, activityInfo, record);
+            shadow.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
+            shadow.addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT);
+            shadow.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            shadow.addFlags(launchMode);
 
-        shadow.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
-        shadow.addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT);
-        shadow.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        shadow.addFlags(launchMode);
-
-        if (testDisplayId != Display.INVALID_DISPLAY) {
-            if (!mAms.isActivityStartAllowedOnDisplay(BlackBoxCore.getContext(), testDisplayId, shadow)) {
-                throw new SecurityException("Secondary display launch denied");
+            if (testDisplayId != Display.INVALID_DISPLAY) {
+                if (!mAms.isActivityStartAllowedOnDisplay(BlackBoxCore.getContext(), testDisplayId, shadow)) {
+                    throw new SecurityException("Secondary display launch denied");
+                }
+                BlackBoxCore.getContext().startActivity(shadow, options);
+            } else {
+                BlackBoxCore.getContext().startActivity(shadow);
             }
-            BlackBoxCore.getContext().startActivity(shadow, options);
-        } else {
-            BlackBoxCore.getContext().startActivity(shadow);
+            dispatched = true;
+            return 0;
+        } finally {
+            if (!dispatched) clearLaunchingActivity(record);
         }
-        return 0;
     }
 
     private int startActivityInSourceTask(Intent intent, String resolvedType,
@@ -332,13 +344,21 @@ public class ActivityStack {
                                           Bundle options,
                                           int userId, ActivityRecord sourceRecord, ActivityInfo activityInfo, int launchMode) {
         ActivityRecord selfRecord = newActivityRecord(intent, activityInfo, resultTo, userId);
-        Intent shadow = startActivityProcess(userId, intent, activityInfo, selfRecord);
-        shadow.setAction(UUID.randomUUID().toString());
-        shadow.addFlags(launchMode);
-        if (resultTo == null) {
-            shadow.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        boolean dispatched = false;
+        try {
+            Intent shadow = startActivityProcess(userId, intent, activityInfo, selfRecord);
+            shadow.setAction(UUID.randomUUID().toString());
+            shadow.addFlags(launchMode);
+            if (resultTo == null) {
+                shadow.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            }
+            int result = realStartActivityLocked(sourceRecord.processRecord.appThread, shadow, null,
+                    resultTo, resultWho, requestCode, flags, options);
+            dispatched = ActivityManagerCompat.isStartResultSuccessful(result);
+            return result;
+        } finally {
+            if (!dispatched) clearLaunchingActivity(selfRecord);
         }
-        return realStartActivityLocked(sourceRecord.processRecord.appThread, shadow, resolvedType, resultTo, resultWho, requestCode, flags, options);
     }
 
     private int realStartActivityLocked(IInterface appThread, Intent intent, String resolvedType,
@@ -351,19 +371,24 @@ public class ActivityStack {
 
             Integer result;
             if (BuildCompat.isR()) {
-                result = BRIActivityManagerR.get(BRActivityManagerNative.get().getDefault()).startActivity(
+                result = BRIActivityTaskManagerR.getWithException(BRActivityTaskManager.get().getService()).startActivity(
                         appThread, BlackBoxCore.getHostPkg(), null, intent,
                         resolvedType, resultTo, resultWho, requestCode, flags, null, options);
+            } else if (BuildCompat.isQ()) {
+                result = BRIActivityTaskManagerQ.getWithException(BRActivityTaskManager.get().getService()).startActivity(
+                        appThread, BlackBoxCore.getHostPkg(), intent,
+                        resolvedType, resultTo, resultWho, requestCode, flags, null, options);
             } else {
-                result = BRIActivityManager.get(BRActivityManagerNative.get().getDefault()).startActivity(
+                result = BRIActivityManager.getWithException(BRActivityManagerNative.get().getDefault()).startActivity(
                         appThread, BlackBoxCore.getHostPkg(), intent,
                         resolvedType, resultTo, resultWho, requestCode, flags, null, options);
             }
-            return result != null ? result : 0;
+            Slog.d(TAG, "realStartActivityLocked res=" + result + " intent=" + intent);
+            return result != null ? result : ActivityManagerCompat.START_CANCELED;
         } catch (Throwable e) {
-            e.printStackTrace();
+            Slog.e(TAG, "realStartActivityLocked failed", e);
         }
-        return 0;
+        return ActivityManagerCompat.START_CANCELED;
     }
 
     private ActivityRecord getTopActivityRecord() {
@@ -436,6 +461,13 @@ public class ActivityStack {
         return targetRecord;
     }
 
+    private void clearLaunchingActivity(ActivityRecord record) {
+        synchronized (mLaunchingActivities) {
+            mLaunchingActivities.remove(record);
+            mHandler.removeMessages(LAUNCH_TIME_OUT, record);
+        }
+    }
+
     private ActivityRecord findActivityRecordByComponentName(int userId, ComponentName
             componentName) {
         ActivityRecord record = null;
@@ -496,10 +528,7 @@ public class ActivityStack {
 
     public void onActivityCreated(ProcessRecord processRecord, int taskId, IBinder
             token, ActivityRecord record) {
-        synchronized (mLaunchingActivities) {
-            mLaunchingActivities.remove(record);
-            mHandler.removeMessages(LAUNCH_TIME_OUT, record);
-        }
+        clearLaunchingActivity(record);
         synchronized (mTasks) {
             synchronizeTasks();
             TaskRecord taskRecord = mTasks.get(taskId);

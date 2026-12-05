@@ -1,6 +1,7 @@
 #include "StackTraceHook.h"
 #include "JniHook/JniHook.h"
 #include "Log.h"
+#include "Utils/SfiAudit.h"
 
 #include <cstring>
 #include <vector>
@@ -60,6 +61,96 @@ bool isBootstrapLoaderFrame(const char *clsName) {
             || startsWith(clsName, "jdk.internal.");
 }
 
+bool isFrameworkComponentFrame(const char *clsName) {
+    if (!clsName) {
+        return false;
+    }
+    return startsWith(clsName, "android.app.ActivityThread")
+            || startsWith(clsName, "android.app.LoadedApk")
+            || startsWith(clsName, "android.app.AppComponentFactory")
+            || strcmp(clsName, "androidx.core.app.CoreComponentFactory") == 0
+            || startsWith(clsName, "android.os.Handler")
+            || startsWith(clsName, "android.os.Looper")
+            || startsWith(clsName, "com.android.internal.os.");
+}
+
+bool checkCallerFrames(JNIEnv *env,
+                       jclass vmStackCls,
+                       jclass threadCls,
+                       jmethodID currentThreadId,
+                       jmethodID getClassNameId,
+                       jobjectArray (*getThreadStackTraceFn)(JNIEnv *, jclass, jobject),
+                       bool allowPureFramework) {
+    if (!env || !getThreadStackTraceFn || !vmStackCls || !threadCls || !currentThreadId || !getClassNameId) {
+        return true;
+    }
+    jobject curThread = env->CallStaticObjectMethod(threadCls, currentThreadId);
+    if (env->ExceptionCheck() || curThread == nullptr) {
+        env->ExceptionClear();
+        return true;
+    }
+    jobjectArray arr = getThreadStackTraceFn(env, vmStackCls, curThread);
+    env->DeleteLocalRef(curThread);
+    if (env->ExceptionCheck() || arr == nullptr) {
+        env->ExceptionClear();
+        return true;
+    }
+
+    jsize len = env->GetArrayLength(arr);
+    jsize limit = allowPureFramework ? len : (len < 32 ? len : 32);
+    bool result = false;
+    bool sawFramework = false;
+    for (jsize i = 0; i < limit; ++i) {
+        jobject elem = env->GetObjectArrayElement(arr, i);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            break;
+        }
+        if (elem == nullptr) {
+            continue;
+        }
+        auto clsStr = reinterpret_cast<jstring>(env->CallObjectMethod(elem, getClassNameId));
+        env->DeleteLocalRef(elem);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            break;
+        }
+        if (clsStr == nullptr) {
+            continue;
+        }
+        const char *utf = env->GetStringUTFChars(clsStr, nullptr);
+        if (utf == nullptr) {
+            env->DeleteLocalRef(clsStr);
+            continue;
+        }
+        bool bootstrap = isBootstrapLoaderFrame(utf);
+        bool blackbox = isBlackBoxFrame(utf);
+        bool framework = allowPureFramework && isFrameworkComponentFrame(utf);
+        env->ReleaseStringUTFChars(clsStr, utf);
+        env->DeleteLocalRef(clsStr);
+
+        if (bootstrap) {
+            continue;
+        }
+        if (blackbox) {
+            result = true;
+            break;
+        }
+        if (framework) {
+            sawFramework = true;
+            continue;
+        }
+        result = false;
+        sawFramework = false;
+        break;
+    }
+    if (allowPureFramework && !result && sawFramework) {
+        result = true;
+    }
+    env->DeleteLocalRef(arr);
+    return result;
+}
+
 jobjectArray filterStackTraceArray(JNIEnv *env, jobjectArray arr) {
     if (arr == nullptr || t_in_stack_filter || gStackTraceElementCls == nullptr || gGetClassNameId == nullptr) {
         return arr;
@@ -105,6 +196,20 @@ jobjectArray filterStackTraceArray(JNIEnv *env, jobjectArray arr) {
     if (kept.size() == static_cast<size_t>(len) || kept.empty()) {
         t_in_stack_filter = false;
         return arr;
+    }
+
+    if (SfiAudit::isEnabled()) {
+        SfiAudit::recordEvent(
+                SfiLayer::kJava,
+                SfiCategory::kStackTraceCheck,
+                SfiAction::kSpoofed,
+                SfiSeverity::kProbe,
+                0,
+                -1,
+                0,
+                static_cast<size_t>(len) - kept.size(),
+                "StackTrace",
+                "filtered_frames");
     }
 
     jobjectArray filtered = env->NewObjectArray(static_cast<jsize>(kept.size()), gStackTraceElementCls, nullptr);
@@ -203,58 +308,11 @@ void StackTraceHook::init(JNIEnv *env) {
 }
 
 bool StackTraceHook::isCallerBlackBox(JNIEnv *env) {
-    if (!env || !orig_getThreadStackTrace || !gVmStackCls || !gThreadCls || !gCurrentThreadId || !gGetClassNameId) {
-        return true;
-    }
-    jobject curThread = env->CallStaticObjectMethod(gThreadCls, gCurrentThreadId);
-    if (env->ExceptionCheck() || curThread == nullptr) {
-        env->ExceptionClear();
-        return true;
-    }
-    jobjectArray arr = orig_getThreadStackTrace(env, gVmStackCls, curThread);
-    env->DeleteLocalRef(curThread);
-    if (env->ExceptionCheck() || arr == nullptr) {
-        env->ExceptionClear();
-        return true;
-    }
+    return checkCallerFrames(
+            env, gVmStackCls, gThreadCls, gCurrentThreadId, gGetClassNameId, orig_getThreadStackTrace, false);
+}
 
-    jsize len = env->GetArrayLength(arr);
-    jsize limit = len < 32 ? len : 32;
-    bool result = false;
-    for (jsize i = 0; i < limit; ++i) {
-        jobject elem = env->GetObjectArrayElement(arr, i);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-            break;
-        }
-        if (elem == nullptr) {
-            continue;
-        }
-        auto clsStr = reinterpret_cast<jstring>(env->CallObjectMethod(elem, gGetClassNameId));
-        env->DeleteLocalRef(elem);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-            break;
-        }
-        if (clsStr == nullptr) {
-            continue;
-        }
-        const char *utf = env->GetStringUTFChars(clsStr, nullptr);
-        if (utf == nullptr) {
-            env->DeleteLocalRef(clsStr);
-            continue;
-        }
-        bool bootstrap = isBootstrapLoaderFrame(utf);
-        bool blackbox = isBlackBoxFrame(utf);
-        env->ReleaseStringUTFChars(clsStr, utf);
-        env->DeleteLocalRef(clsStr);
-
-        if (bootstrap) {
-            continue;
-        }
-        result = blackbox;
-        break;
-    }
-    env->DeleteLocalRef(arr);
-    return result;
+bool StackTraceHook::isCallerBlackBoxOrFrameworkComponent(JNIEnv *env) {
+    return checkCallerFrames(
+            env, gVmStackCls, gThreadCls, gCurrentThreadId, gGetClassNameId, orig_getThreadStackTrace, true);
 }

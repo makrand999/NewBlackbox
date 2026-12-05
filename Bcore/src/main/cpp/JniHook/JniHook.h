@@ -18,6 +18,14 @@ public:
                            bool is_static);
     static void HookJniFun(JNIEnv *env, jobject java_method, void *new_fun, void **orig_fun, bool is_static);
     static bool IsCriticalNative(JNIEnv *env, const char *class_name, const char *method_name, const char *sign, bool is_static);
+    static void *GetNativeMethodAddress(JNIEnv *env, const char *class_name, const char *method_name, const char *sign, bool is_static);
+    static unsigned int GetArtMethodSize();
+    static int GetArtMethodFlagsOffset();
+    static int GetArtMethodNativeOffset();
+    static int GetApiLevel();
+    static void *GetExecutableArtMethod(JNIEnv *env, jobject executable);
+    static bool SetExecutableArtMethod(JNIEnv *env, jobject executable, void *artMethod);
+    static void *GetGenericJniTrampoline(JNIEnv *env);
 };
 
 #endif 

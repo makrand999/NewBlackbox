@@ -25,7 +25,7 @@ const artifactLifetime = 24 * 60 * 60 * 1000;
 const resultLifetime = 7 * artifactLifetime;
 const recordingSkippedReads = new Set([
   'get_ui_tree', 'screenshot', 'get_logs', 'get_failure_bundle', 'get_notifications',
-  'get_network_logs', 'inspect_guest', 'sample_guest_threads', 'get_guest_launch_trace',
+  'get_network_logs', 'inspect_guest', 'sample_guest_threads', 'get_guest_launch_trace', 'list_test_hooks',
   'list_guest_files', 'read_guest_file', 'get_guest_meminfo', 'list_guest_proc',
   'read_guest_proc', 'list_installed_apps', 'list_host_apps',
   'list_snapshots', 'memory_list', 'memory_dump', 'memory_read',
@@ -250,7 +250,14 @@ export function createControlPlane(config) {
       finish(row, 'succeeded', result.value);
     } catch (error) {
       if (error.remote && error.remote.reason !== 'outcome_unknown') {
-        finish(row, 'failed', error.remote);
+        const remote = error.remote;
+        if (remote.reason === 'environment_rejected' &&
+            (body.command !== 'launch' || !remote.evidence ||
+             remote.evidence.message !== body.args?.environment_rejection_text)) {
+          finish(row, 'failed', { reason: 'unsupported', retryable: false });
+        } else {
+          finish(row, 'failed', remote);
+        }
       } else {
         const uncertain = isMutation(body.command);
         finish(row, uncertain ? 'unknown' : 'failed', {
@@ -345,6 +352,20 @@ export function createControlPlane(config) {
                 message.error.data.reason : 'unsupported',
               retryable: message.error.data?.retryable === true,
             };
+            const details = message.error.data?.details;
+            const reason = error.remote.reason;
+            if (reason === 'environment_rejected' && typeof details?.message === 'string' &&
+                details.message.length > 0 && details.message.length <= 512 &&
+                typeof details.activity_name === 'string' && details.activity_name.length <= 512 &&
+                isId(details.window_id)) {
+              error.remote.evidence = {
+                message: details.message, activity_name: details.activity_name, window_id: details.window_id,
+              };
+            }
+            if ((reason === 'launch_dispatch_failed' || reason === 'headless_launch_failed') &&
+                Number.isInteger(details?.start_result)) {
+              error.remote.start_result = details.start_result;
+            }
             pending.reject(error);
           } else {
             pending.resolve(message.result);

@@ -53,10 +53,21 @@ public class OsStub extends ClassInvocationStub {
                     continue;
                 if (args[i] instanceof String && ((String) args[i]).startsWith("/")) {
                     String orig = (String) args[i];
+                    if (NativeCore.isSfiAuditEnabled() && containsHostMarker(orig)) {
+                        NativeCore.recordJavaAuditEvent(
+                                "CRITICAL_HOST_LEAK", "JAVA", orig, "LEAK_DETECTED", buildJavaStackSummary());
+                    }
                     if (ioReady && NativeCore.isPathBlockedForGuest(orig)) {
+                        if (NativeCore.isSfiAuditEnabled()) {
+                            NativeCore.recordJavaAuditEvent("HOST_PATH_PROBE", "JAVA", orig, "BLOCKED", method.getName());
+                        }
                         throw new ErrnoException(method.getName(), OsConstants.ENOENT);
                     }
-                    args[i] = IOCore.get().redirectPath(orig);
+                    String redirected = IOCore.get().redirectPath(orig);
+                    if (NativeCore.isSfiAuditEnabled() && orig.startsWith("/proc/") && !orig.equals(redirected)) {
+                        NativeCore.recordJavaAuditEvent("PROC_MAPS", "JAVA", orig, "SPOOFED", method.getName());
+                    }
+                    args[i] = redirected;
                 }
             }
         }
@@ -105,7 +116,13 @@ public class OsStub extends ClassInvocationStub {
             if (result instanceof String) {
                 String filtered = NativeCore.filterReadlinkTarget(linkPath, (String) result);
                 if (filtered == null) {
+                    if (NativeCore.isSfiAuditEnabled()) {
+                        NativeCore.recordJavaAuditEvent("PROC_INFO", "JAVA", linkPath, "BLOCKED", "readlink");
+                    }
                     throw new ErrnoException("readlink", OsConstants.ENOENT);
+                }
+                if (NativeCore.isSfiAuditEnabled() && !filtered.equals(result)) {
+                    NativeCore.recordJavaAuditEvent("PROC_INFO", "JAVA", linkPath, "SPOOFED", "readlink");
                 }
                 return filtered;
             }
@@ -122,5 +139,44 @@ public class OsStub extends ClassInvocationStub {
         } else {
             return BlackBoxCore.getHostUid();
         }
+    }
+
+    private static boolean containsHostMarker(String path) {
+        if (path == null || path.isEmpty()) {
+            return false;
+        }
+        String hostPkg = BlackBoxCore.getHostPkg();
+        return path.contains("/blackbox/")
+                || path.contains("libblackbox.so")
+                || (hostPkg != null && !hostPkg.isEmpty() && path.contains(hostPkg));
+    }
+
+    private static String buildJavaStackSummary() {
+        StackTraceElement[] trace = Thread.currentThread().getStackTrace();
+        StringBuilder sb = new StringBuilder();
+        int count = 0;
+        for (StackTraceElement el : trace) {
+            String cls = el.getClassName();
+            if (cls == null
+                    || cls.startsWith("dalvik.system.")
+                    || cls.startsWith("java.lang.Thread")
+                    || cls.startsWith("java.lang.reflect.")
+                    || cls.contains("OsStub")
+                    || cls.contains("ClassInvocationStub")
+                    || cls.contains("NativeCore")
+                    || cls.startsWith("com.sun.proxy.")
+                    || cls.startsWith("$Proxy")) {
+                continue;
+            }
+            if (count > 0) sb.append(" <- ");
+            int dot = cls.lastIndexOf('.');
+            sb.append(dot >= 0 ? cls.substring(dot + 1) : cls)
+                    .append('.')
+                    .append(el.getMethodName())
+                    .append(':')
+                    .append(el.getLineNumber());
+            if (++count >= 4) break;
+        }
+        return sb.toString();
     }
 }

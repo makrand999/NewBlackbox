@@ -251,6 +251,15 @@ public class PathStealthInstrumentationTest {
             }
             assertTrue("Concurrent /proc reads failed or leaked",
                     report.getBoolean("concurrentProcOk"));
+            assertFalse("Parent traversal files/../../ must not expose container directories",
+                    report.getBoolean("dotDotParentListed"));
+            assertTrue("Relative .. inside guest files dir should still resolve",
+                    report.getBoolean("dotDotInsideWorks"));
+            if (IOCore.shouldSpoofInternalDataDir()) {
+                String tmpdir = report.getString("javaIoTmpdir");
+                assertFalse("java.io.tmpdir leaked host/blackbox path: " + tmpdir,
+                        tmpdir.contains("top.niunaijun.blackbox") || tmpdir.contains("/blackbox/"));
+            }
         } finally {
             //noinspection ResultOfMethodCallIgnored
             reportFile.delete();

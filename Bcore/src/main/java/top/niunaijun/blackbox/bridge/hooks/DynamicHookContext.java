@@ -21,9 +21,9 @@ public final class DynamicHookContext {
     private final ClassLoader guestClassLoader;
     private final JSONObject config;
 
-    DynamicHookContext(String moduleId, String packageName, int userId, String processName,
-                       String hostPackageName, Context hostContext, Context packageContext,
-                       ClassLoader guestClassLoader, JSONObject config) {
+    public DynamicHookContext(String moduleId, String packageName, int userId, String processName,
+                              String hostPackageName, Context hostContext, Context packageContext,
+                              ClassLoader guestClassLoader, JSONObject config) {
         this.moduleId = moduleId;
         this.packageName = packageName;
         this.userId = userId;

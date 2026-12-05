@@ -57,6 +57,8 @@
     <string name="daemon_enable">Daemon</string>
     <string name="disable_flag_secure">Disable Flag Secure</string>
     <string name="disable_flag_secure_summary">Allow screenshots and screen recording in apps</string>
+    <string name="sfi_audit_enable">SFI &amp; VM Probe Audit</string>
+    <string name="sfi_audit_enable_summary">Log out-of-bounds memory scans, hook misses, and VM probes (debug only)</string>
     <string name="test_runner">Android test runner</string>
     <string name="runner_armed">Runner armed</string>
     <string name="runner_disarmed">Runner disarmed</string>
@@ -91,4 +93,23 @@
     <string name="update_open_settings">Open settings</string>
     <string name="update_installer_failed">Could not open the Android installer</string>
     <string name="runner_headless">Run new test sessions on a private display</string>
+    <string name="script_manager">Script Manager</string>
+    <string name="app_scripts">Scripts</string>
+    <string name="scripts_scope_all">All installed scripts</string>
+    <string name="scripts_scope_app">Scripts for %1$s</string>
+    <string name="scripts_paste_json">Paste JSON</string>
+    <string name="scripts_import">Import Script</string>
+    <string name="scripts_export">Export / Copy</string>
+    <string name="scripts_delete">Delete</string>
+    <string name="scripts_options">Script Options</string>
+    <string name="scripts_save_options">Save Options</string>
+    <string name="scripts_restart_banner">Some changes need an app restart to take effect.</string>
+    <string name="scripts_restart_app">Restart App</string>
+    <string name="scripts_empty_title">No scripts yet</string>
+    <string name="scripts_empty_subtitle">Scripts created by your agent or imported as .bbscript.json files will appear here with simple toggles.</string>
+    <string name="scripts_floating_toggle">In-app script floating button</string>
+    <string name="scripts_floating_toggle_summary">Show a quick-toggle pill inside virtualized apps that have scripts</string>
+    <string name="scripts_search_hint">Search scripts…</string>
+    <string name="scripts_chip_all">All Apps</string>
+    <string name="scripts_chip_global">Global (*)</string>
 </resources>

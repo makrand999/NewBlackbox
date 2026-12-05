@@ -6,6 +6,7 @@ import android.os.Bundle
 import androidx.preference.Preference
 import androidx.preference.PreferenceFragmentCompat
 import top.niunaijun.blackbox.BlackBoxCore
+import top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore
 import top.niunaijun.blackboxa.R
 import top.niunaijun.blackboxa.app.AppManager
 import top.niunaijun.blackboxa.bridge.BridgeRunnerActivity
@@ -42,6 +43,21 @@ class SettingFragment : PreferenceFragmentCompat() {
             disableFlagSecurePreference
         }
 
+        invalidHideState {
+            val sfiAuditPreference: Preference = (findPreference("sfi_audit_enable")!!)
+            val mSfiAuditEnable = AppManager.mBlackBoxLoader.sfiAuditEnable()
+            sfiAuditPreference.setDefaultValue(mSfiAuditEnable)
+            sfiAuditPreference
+        }
+
+        findPreference<androidx.preference.SwitchPreferenceCompat>("script_floating_toggle")?.apply {
+            isChecked = BridgeScriptStore.isOverlayEnabled(requireContext())
+            setOnPreferenceChangeListener { _, newValue ->
+                BridgeScriptStore.setOverlayEnabled(requireContext(), newValue == true)
+                true
+            }
+        }
+
         findPreference<Preference>("test_runner")?.apply {
             isVisible = Build.VERSION.SDK_INT >= 29
             setOnPreferenceClickListener {
@@ -66,6 +82,9 @@ class SettingFragment : PreferenceFragmentCompat() {
                 }
                 "disable_flag_secure" -> {
                     AppManager.mBlackBoxLoader.invalidDisableFlagSecure(tmpHide)
+                }
+                "sfi_audit_enable" -> {
+                    AppManager.mBlackBoxLoader.invalidSfiAuditEnable(tmpHide)
                 }
             }
 

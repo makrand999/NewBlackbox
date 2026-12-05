@@ -11,6 +11,7 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.Signature;
 import android.net.Uri;
+import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -47,6 +48,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.core.env.AppSystemEnv;
@@ -60,6 +62,8 @@ import top.niunaijun.blackbox.entity.pm.InstallResult;
 import top.niunaijun.blackbox.proxy.ProxyManifest;
 import top.niunaijun.blackbox.proxy.record.ProxyBroadcastRecord;
 import top.niunaijun.blackbox.utils.FileUtils;
+import top.niunaijun.blackbox.utils.Slog;
+import top.niunaijun.blackbox.utils.compat.ActivityManagerCompat;
 
 public final class BridgeBrokerService extends Service {
     private static final long MAX_APK = 256L * 1024 * 1024;
@@ -81,6 +85,52 @@ public final class BridgeBrokerService extends Service {
     private HandlerThread worker;
     private Handler handler;
     private Messenger endpoint;
+    private final IBridgeTestHooks.Stub localTestHookEndpoint = new IBridgeTestHooks.Stub() {
+        @Override
+        public Bundle request(String method, String arguments) {
+            if (!isRunnerProcess()) throw new SecurityException("Expected the BlackBox runner process");
+            boolean isScript = method != null && method.startsWith("scripts.");
+            int maxLen = isScript ? 2_097_152 : 4_096;
+            if (shuttingDown || arguments == null || arguments.length() > maxLen) {
+                return GuestBridgeUi.error("device_not_ready");
+            }
+            JSONObject params;
+            try {
+                params = new JSONObject(arguments);
+            } catch (org.json.JSONException invalid) {
+                return GuestBridgeUi.error("unsupported");
+            }
+            boolean agent = "device.execute".equals(method);
+            if (agent && !BridgePolicy.isTestHookCommand(params.optString("command"))) {
+                return GuestBridgeUi.error("unsupported");
+            }
+            long now = SystemClock.elapsedRealtime();
+            long deadline = agent ? Math.min(now + 120_000, params.optLong("deadline", now))
+                    : (isScript ? now + 15_000 : now + 8_000);
+            if (deadline <= now) return GuestBridgeUi.error("deadline_exceeded");
+            FutureTask<Bundle> task = new FutureTask<>(() -> {
+                if (shuttingDown || SystemClock.elapsedRealtime() >= deadline) {
+                    return GuestBridgeUi.error("deadline_exceeded");
+                }
+                if (agent) return execute(params, null, null);
+                if (isScript) return localScripts(method, params, deadline);
+                return localTestHooks(method, params, deadline);
+            });
+            if (!handler.post(task)) return GuestBridgeUi.error("device_not_ready");
+            try {
+                return task.get(Math.max(1, deadline - SystemClock.elapsedRealtime()) + 250, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException expired) {
+                task.cancel(false);
+                return GuestBridgeUi.error("outcome_unknown");
+            } catch (InterruptedException interrupted) {
+                task.cancel(false);
+                Thread.currentThread().interrupt();
+                return GuestBridgeUi.error("outcome_unknown");
+            } catch (Exception unavailable) {
+                return GuestBridgeUi.error("device_not_ready");
+            }
+        }
+    };
     private File directory;
     private File activeApkDir;
     private File activeApk;
@@ -131,7 +181,45 @@ public final class BridgeBrokerService extends Service {
 
     @Override
     public IBinder onBind(Intent intent) {
+        if (BridgePolicy.ACTION_TEST_HOOKS.equals(intent.getAction())) return localTestHookEndpoint;
         return endpoint.getBinder();
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && BridgePolicy.ACTION_RESTART_GUEST.equals(intent.getAction())) {
+            final String restartPkg = intent.getStringExtra(BridgePolicy.EXTRA_PACKAGE_NAME);
+            final int restartUser = intent.getIntExtra(BridgePolicy.EXTRA_USER_ID, 0);
+            if (restartPkg != null && !restartPkg.trim().isEmpty() && handler != null) {
+                handler.post(() -> {
+                    if (BlackBoxCore.get().isInstalled(restartPkg, restartUser)) {
+                        BlackBoxCore.get().stopPackage(restartPkg, restartUser);
+                        handler.postDelayed(() -> BlackBoxCore.get().launchApk(restartPkg, restartUser), 250);
+                    }
+                });
+            }
+        }
+        return START_NOT_STICKY;
+    }
+
+    private boolean isRunnerProcess() {
+        int uid = Binder.getCallingUid();
+        int pid = Binder.getCallingPid();
+        if (uid != android.os.Process.myUid() || pid <= 0 || pid == android.os.Process.myPid()) return false;
+        long identity = Binder.clearCallingIdentity();
+        try {
+            ActivityManager manager = getSystemService(ActivityManager.class);
+            List<ActivityManager.RunningAppProcessInfo> processes =
+                    manager == null ? null : manager.getRunningAppProcesses();
+            if (processes == null) return false;
+            String runnerProcessName = getApplicationInfo().processName;
+            for (ActivityManager.RunningAppProcessInfo process : processes) {
+                if (process.pid == pid && process.uid == uid && runnerProcessName.equals(process.processName)) return true;
+            }
+            return false;
+        } finally {
+            Binder.restoreCallingIdentity(identity);
+        }
     }
 
     @Override
@@ -164,7 +252,10 @@ public final class BridgeBrokerService extends Service {
                 case "lease.renew": result = renew(params); break;
                 case "lease.close": result = close(params); break;
                 case "device.recover": result = recoverDevice(); break;
-                case "device.execute": result = execute(params, asset, splitAssets); break;
+                case "device.execute":
+                    result = BridgePolicy.isTestHookCommand(params.optString("command"))
+                            ? GuestBridgeUi.error("unsupported") : execute(params, asset, splitAssets);
+                    break;
                 default: result = GuestBridgeUi.error("unsupported");
             }
         } catch (Exception error) {
@@ -368,7 +459,12 @@ public final class BridgeBrokerService extends Service {
                 "get_guest_launch_trace", "list_guest_files", "read_guest_file", "get_guest_meminfo",
                 "list_guest_proc", "read_guest_proc", "list_installed_apps",
                 "list_host_apps", "list_snapshots", "memory_list", "memory_dump", "memory_read",
-                "list_hooks", "get_hook_status", "gms_status").contains(command);
+                "list_hooks", "get_hook_status", "gms_status", "list_test_hooks",
+                "list_scripts", "get_script", "export_script", "get_script_status",
+                "inspect_guest_ui", "inspect_guest_classes", "inspect_guest_libs", "inspect_guest_prefs",
+                "inspect_guest_instances", "inspect_guest_databases",
+                "memory_maps", "memory_scan", "memory_read_bytes", "memory_pointer_chain",
+                "get_native_trace", "get_ssl_logs", "trace_read").contains(command);
     }
 
     private Bundle execute(JSONObject params, ParcelFileDescriptor asset,
@@ -419,6 +515,10 @@ public final class BridgeBrokerService extends Service {
             case "list_snapshots": return listSnapshots(args);
             case "delete_snapshot": return deleteSnapshot(args);
             case "configure_plugins": return configurePlugins(args, operationDeadline);
+            case "list_test_hooks": return listTestHooks(operationDeadline);
+            case "set_test_hook": return setTestHook(args, operationDeadline);
+            case "stop_test_guest": return stopTestGuest(args, operationDeadline);
+            case "restart_test_guest": return restartTestGuest(args, operationDeadline);
             case "list_hooks": return listHooks(args);
             case "get_hook_status": return getHookStatus();
             case "upsert_hook_rule": return upsertHookRule(args);
@@ -426,6 +526,38 @@ public final class BridgeBrokerService extends Service {
             case "install_hook_dex": return installHookDex(args, asset);
             case "delete_hook_dex": return deleteHookDex(args);
             case "clear_hooks": return clearHooks();
+            case "list_scripts": return listScripts(args, operationDeadline);
+            case "get_script": return getScript(args, operationDeadline);
+            case "upsert_script": return upsertScript(args, asset, operationDeadline);
+            case "set_script_enabled": return setScriptEnabled(args, operationDeadline);
+            case "update_script_settings": return updateScriptSettings(args, operationDeadline);
+            case "delete_script": return deleteScript(args, operationDeadline);
+            case "export_script": return exportScript(args);
+            case "import_script": return importScript(args, operationDeadline);
+            case "get_script_status": return getScriptStatus(args, operationDeadline);
+            case "reload_scripts": return reloadScripts(args, operationDeadline);
+            case "inspect_guest_ui":
+            case "inspect_guest_classes":
+            case "inspect_guest_libs":
+            case "inspect_guest_prefs":
+            case "inspect_guest_instances":
+            case "invoke_guest_method":
+            case "inspect_guest_databases":
+            case "memory_maps":
+            case "memory_scan":
+            case "memory_read_bytes":
+            case "memory_write_bytes":
+            case "memory_pointer_chain":
+            case "memory_freeze":
+            case "native_patch":
+            case "get_native_trace":
+            case "get_ssl_logs":
+            case "trace_start":
+            case "trace_stop":
+            case "trace_read":
+            case "eval_script":
+                if (!unlocked()) return GuestBridgeUi.error("device_not_ready");
+                return guest(command, args, operationDeadline);
             case "gms_status": return gmsStatus(args);
             case "install_gms_apk": return installGmsApk(args, asset);
             case "uninstall_gms": return uninstallGms(args);
@@ -841,7 +973,7 @@ public final class BridgeBrokerService extends Service {
         versionCode = hostInfo.getLongVersionCode();
         splitCount = hostInfo.applicationInfo.splitSourceDirs != null
                 ? hostInfo.applicationInfo.splitSourceDirs.length : 0;
-        BridgePlugins.apply(userId, packageName, pluginConfiguration);
+        applyPluginConfiguration(pluginConfiguration);
         log("guest.installed");
         return GuestBridgeUi.value(new JSONObject()
                 .put("package_name", packageName)
@@ -956,7 +1088,7 @@ public final class BridgeBrokerService extends Service {
             }
             clonedFromHost = false;
             splitCount = numSplits;
-            BridgePlugins.apply(userId, packageName, pluginConfiguration);
+            applyPluginConfiguration(pluginConfiguration);
             apkDigest = digest;
             versionCode = metadata.getLongVersionCode();
             log("guest.installed");
@@ -1041,36 +1173,53 @@ public final class BridgeBrokerService extends Service {
         } else {
             target = buildScopedIntent(args);
             if (target == null) return GuestBridgeUi.error("unsupported");
-            if (BlackBoxCore.getBPackageManager().resolveActivity(target, PackageManager.GET_ACTIVITIES, null, userId) == null) {
+            if (BlackBoxCore.getBPackageManager().resolveActivity(target, PackageManager.GET_ACTIVITIES, target.getType(), userId) == null) {
                 return GuestBridgeUi.error("guest_no_launcher");
             }
         }
         if (target == null) return GuestBridgeUi.error("guest_no_launcher");
         target.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        if (args.optBoolean("clear_task", false)) {
+        boolean clearTask = args.optBoolean("clear_task", false);
+        if (clearTask) {
             target.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK);
         }
+        String rejectionText = args.optString("environment_rejection_text", "");
+        if (args.has("environment_rejection_text") && (!(args.opt("environment_rejection_text") instanceof String)
+                || rejectionText.trim().isEmpty() || rejectionText.length() > 512)) {
+            return GuestBridgeUi.error("unsupported");
+        }
+        if (testHooks.containsKey(packageName) && guestProcesses().isEmpty()) {
+            applyPluginConfiguration(pluginConfiguration);
+        }
+        long dispatchStartedAt = SystemClock.elapsedRealtimeNanos();
         latestAnr = null;
-        if (headlessDisplay != null) {
-            try {
-                BActivityManagerService.get().startActivity(target, userId);
-            } catch (RuntimeException rejected) {
-                return GuestBridgeUi.error("headless_launch_failed");
-            }
-        } else {
-            BlackBoxCore.get().startActivity(target, userId);
+        String dispatchFailure = headlessDisplay != null ? "headless_launch_failed" : "launch_dispatch_failed";
+        int startResult;
+        try {
+            startResult = BActivityManagerService.get().startActivity(target, userId);
+        } catch (RuntimeException rejected) {
+            Slog.w("BridgeBrokerService", "Unable to dispatch guest activity", rejected);
+            return GuestBridgeUi.error(dispatchFailure);
+        }
+        if (!ActivityManagerCompat.isStartResultSuccessful(startResult)) {
+            return GuestBridgeUi.error(dispatchFailure, new JSONObject().put("start_result", startResult));
         }
         log("guest.launch_requested");
 
-        if (headlessDisplay == null && !args.optBoolean("wait_for_window", true)) {
-            return GuestBridgeUi.value(new JSONObject().put("launched", true).put("guest_generation", guestGeneration));
+        if (headlessDisplay == null && rejectionText.isEmpty() && !args.optBoolean("wait_for_window", true)) {
+            return GuestBridgeUi.value(new JSONObject().put("launched", true)
+                    .put("window_confirmed", false).put("guest_generation", guestGeneration));
         }
+        long launchAfter = startResult == ActivityManagerCompat.START_SUCCESS ? dispatchStartedAt : 0;
+        JSONObject statusArgs = new JSONObject().put("environment_rejection_text", rejectionText)
+                .put("launch_after_ns", launchAfter);
         while (SystemClock.elapsedRealtime() < deadline && uiDisplayAvailable()) {
-            Bundle status = guest("status", new JSONObject(), Math.min(deadline, SystemClock.elapsedRealtime() + 300));
+            Bundle status = guest("launch_status", statusArgs, Math.min(deadline, SystemClock.elapsedRealtime() + 300));
             String failure = status.getString("error");
             if (failure == null) {
                 recordUiSummaryFromBundle(status);
-                JSONObject result = new JSONObject(status.getString("json")).put("guest_generation", guestGeneration);
+                JSONObject result = new JSONObject(status.getString("json")).put("guest_generation", guestGeneration)
+                        .put("window_confirmed", true);
                 if (headlessDisplay != null) result.put("launched", true);
                 emit("guest.ready");
                 return GuestBridgeUi.value(result);
@@ -1080,13 +1229,18 @@ public final class BridgeBrokerService extends Service {
                 return status;
             }
             if ("guest_ui_unavailable".equals(failure) || "guest_exited".equals(failure)) return status;
+            if ("environment_rejected".equals(failure)) {
+                log("guest.environment_rejected");
+                return status;
+            }
             SystemClock.sleep(100);
         }
         if (headlessDisplay != null && !headlessDisplay.available()) {
             return GuestBridgeUi.error("headless_display_unavailable");
         }
+        if (!uiDisplayAvailable()) return GuestBridgeUi.error("device_not_ready");
         log("guest.launch_unconfirmed");
-        return GuestBridgeUi.error("outcome_unknown");
+        return GuestBridgeUi.error("launch_window_timeout");
     }
 
     private Intent buildScopedIntent(JSONObject args) throws Exception {
@@ -1397,7 +1551,7 @@ public final class BridgeBrokerService extends Service {
             if (!packageName.equals(record.getPackageName()) || record.bActivityThread == null) continue;
             if (SystemClock.elapsedRealtime() >= deadline) return GuestBridgeUi.error("deadline_exceeded");
             try {
-                if (observedGuest == null && "status".equals(command)) observe(record);
+                if (observedGuest == null && ("status".equals(command) || "launch_status".equals(command))) observe(record);
                 Bundle result = requestGuest(record, command, args, deadline);
                 if (!"no_active_window".equals(result.getString("error"))) {
                     observe(record);
@@ -1622,6 +1776,9 @@ public final class BridgeBrokerService extends Service {
         for (BridgeSnapshot saved : snapshots.values()) saved.file().delete();
         snapshots.clear();
         pluginConfiguration = new JSONObject();
+        testHooks.clear();
+        testHookScopeKey = "";
+        testHookScope = "";
         leaseId = null;
         packageName = null;
         apkDigest = null;
@@ -1668,7 +1825,7 @@ public final class BridgeBrokerService extends Service {
         }
         try {
             if (saved != null) saved.restore(userId, packageName, deadline);
-            BridgePlugins.apply(userId, packageName, pluginConfiguration);
+            applyPluginConfiguration(pluginConfiguration);
         } catch (Exception error) {
             quarantined = true;
             return GuestBridgeUi.error("reset_incomplete");
@@ -1736,12 +1893,117 @@ public final class BridgeBrokerService extends Service {
     }
 
     private JSONObject pluginConfiguration = new JSONObject();
+    private final Map<String, BridgeTestHooks> testHooks = new LinkedHashMap<>();
+    private String testHookScopeKey = "";
+    private String testHookScope = "";
+
+    private Bundle localTestHooks(String method, JSONObject args, long deadline) throws Exception {
+        if (!BridgePolicy.runnerVisible(this)) return GuestBridgeUi.error("device_not_ready");
+        deadline = Math.min(leaseDeadline, deadline);
+        switch (method) {
+            case "test_hooks.list": return listTestHooks(deadline);
+            case "test_hooks.set": return setTestHook(args, deadline);
+            case "test_hooks.stop": return stopTestGuest(args, deadline);
+            case "test_hooks.restart": return restartTestGuest(args, deadline);
+            default: return GuestBridgeUi.error("unsupported");
+        }
+    }
+
+    private boolean hasTestHookTarget(long deadline) {
+        return leaseId != null && !quarantined && SystemClock.elapsedRealtime() < Math.min(leaseDeadline, deadline)
+                && BridgePolicy.isTestUser(userId) && packageName != null && apkDigest != null
+                && BlackBoxCore.get().isInstalled(packageName, userId);
+    }
+
+    private String currentTestHookScope() {
+        String key = leaseId + "\n" + leaseGeneration + "\n" + userId + "\n" + packageName + "\n" + apkDigest;
+        if (!key.equals(testHookScopeKey)) {
+            testHookScopeKey = key;
+            testHookScope = java.util.UUID.randomUUID().toString();
+        }
+        return testHookScope;
+    }
+
+    private List<ProcessRecord> guestProcesses() {
+        List<ProcessRecord> processes = BProcessManagerService.get().getPackageProcessAsUser(packageName, userId);
+        processes.removeIf(record -> record.userId != userId || !packageName.equals(record.getPackageName()));
+        return processes;
+    }
+
+    private void applyPluginConfiguration(JSONObject config) throws Exception {
+        BridgeTestHooks hooks = testHooks.get(packageName);
+        BridgePlugins.apply(userId, packageName, hooks == null ? config : hooks.applyTo(config));
+    }
+
+    private Bundle listTestHooks(long deadline) throws Exception {
+        if (!hasTestHookTarget(deadline)) {
+            return GuestBridgeUi.value(new JSONObject().put("available", false));
+        }
+        BridgeTestHooks hooks = testHooks.get(packageName);
+        JSONObject next = hooks == null ? BridgeTestHooks.fixtureState(pluginConfiguration)
+                : hooks.nextLaunch(pluginConfiguration);
+        JSONArray processes = new JSONArray();
+        boolean restartPending = false;
+        for (ProcessRecord record : guestProcesses()) {
+            JSONObject state = new JSONObject().put("ready", false);
+            if (record.bActivityThread != null && SystemClock.elapsedRealtime() < deadline) {
+                try {
+                    Bundle reply = requestGuest(record, "get_test_hook_state", new JSONObject(), deadline);
+                    String json = reply.getString("json");
+                    if (json != null) state = new JSONObject(json);
+                } catch (RemoteException ignored) {
+                    continue;
+                }
+            }
+            if (state.optBoolean("ready") && !BridgeTestHooks.matchesNextLaunch(state, next)) restartPending = true;
+            processes.put(state.put("pid", record.pid).put("process_name", record.processName));
+        }
+        return GuestBridgeUi.value(new JSONObject().put("available", true)
+                .put("package_name", packageName).put("user_id", userId)
+                .put("scope", currentTestHookScope()).put("next_launch", next)
+                .put("restart_pending", restartPending).put("processes", processes));
+    }
+
+    private Bundle setTestHook(JSONObject args, long deadline) throws Exception {
+        if (!hasTestHookTarget(deadline) || !currentTestHookScope().equals(args.optString("scope"))) {
+            return GuestBridgeUi.error("test_hook_target_changed");
+        }
+        BridgeTestHooks hooks = testHooks.get(packageName);
+        if (hooks == null) hooks = new BridgeTestHooks();
+        if (!hooks.update(args, pluginConfiguration)) return GuestBridgeUi.error("invalid_test_hook");
+        testHooks.put(packageName, hooks);
+        return listTestHooks(deadline);
+    }
+
+    private Bundle restartTestGuest(JSONObject args, long deadline) throws Exception {
+        if (!hasTestHookTarget(deadline) || !currentTestHookScope().equals(args.optString("scope"))) {
+            return GuestBridgeUi.error("test_hook_target_changed");
+        }
+        if (!uiDisplayAvailable() || (headlessDisplay == null && !BridgePolicy.runnerVisible(this)
+                && !BridgePolicy.canLaunchInBackground(this))) {
+            return GuestBridgeUi.error("device_not_ready");
+        }
+        if (BlackBoxCore.getBPackageManager().getLaunchIntentForPackage(packageName, userId) == null) {
+            return GuestBridgeUi.error("guest_no_launcher");
+        }
+        if (!stopGuest(deadline)) return GuestBridgeUi.error("guest_hung");
+        if (SystemClock.elapsedRealtime() >= deadline) return GuestBridgeUi.error("deadline_exceeded");
+        return launch(new JSONObject(), deadline);
+    }
+
+    private Bundle stopTestGuest(JSONObject args, long deadline) throws Exception {
+        if (!hasTestHookTarget(deadline) || !currentTestHookScope().equals(args.optString("scope"))) {
+            return GuestBridgeUi.error("test_hook_target_changed");
+        }
+        if (!stopGuest(deadline)) return GuestBridgeUi.error("guest_hung");
+        return listTestHooks(deadline);
+    }
 
     private Bundle configurePlugins(JSONObject args, long deadline) throws Exception {
         if (userId >= 0 && !BridgePolicy.isTestUser(userId)) return GuestBridgeUi.error("unsupported");
         JSONObject checked = BridgePlugins.validate(args);
         if (userId >= 0 && !stopGuest(deadline)) return GuestBridgeUi.error("guest_hung");
-        if (userId >= 0) BridgePlugins.apply(userId, packageName, checked);
+        if (userId >= 0) applyPluginConfiguration(checked);
         pluginConfiguration = checked;
         return GuestBridgeUi.value(new JSONObject().put("configured", true));
     }
@@ -1840,6 +2102,225 @@ public final class BridgeBrokerService extends Service {
         JSONObject res = top.niunaijun.blackbox.bridge.hooks.BridgeHookStore.clearAll(this);
         log("hook.cleared");
         return GuestBridgeUi.value(res);
+    }
+
+    private Bundle localScripts(String method, JSONObject args, long deadline) throws Exception {
+        switch (method) {
+            case "scripts.list": return listScripts(args, deadline);
+            case "scripts.get": return getScript(args, deadline);
+            case "scripts.set_enabled": return setScriptEnabled(args, deadline);
+            case "scripts.update_settings": return updateScriptSettings(args, deadline);
+            case "scripts.upsert": return upsertScript(args, null, deadline);
+            case "scripts.import": return importScript(args, deadline);
+            case "scripts.export": return exportScript(args);
+            case "scripts.delete": return deleteScript(args, deadline);
+            case "scripts.reload": return reloadScripts(args, deadline);
+            case "scripts.restart_app": return restartScriptApp(args);
+            default: return GuestBridgeUi.error("unsupported");
+        }
+    }
+
+    private JSONArray reloadLiveProcesses(String packageFilter, long deadline) {
+        JSONArray results = new JSONArray();
+        List<ProcessRecord> running = BProcessManagerService.get().getRunningProcesses();
+        if (running == null) return results;
+        for (ProcessRecord record : running) {
+            if (record == null || record.bActivityThread == null || !record.bActivityThread.asBinder().isBinderAlive()) {
+                continue;
+            }
+            String procPkg = record.getPackageName();
+            if (packageFilter != null && !packageFilter.isEmpty()
+                    && !top.niunaijun.blackbox.bridge.hooks.BridgeHookStore.matchesPackage(packageFilter, procPkg)) {
+                continue;
+            }
+            if (SystemClock.elapsedRealtime() >= deadline) break;
+            try {
+                Bundle reply = requestGuest(record, "scripts_reload", new JSONObject(), deadline);
+                String json = reply.getString("json");
+                if (json != null) {
+                    results.put(new JSONObject(json));
+                }
+            } catch (Exception ignored) {}
+        }
+        return results;
+    }
+
+    private JSONArray queryLiveScriptStates(String packageFilter, int userFilter, long deadline) {
+        JSONArray states = new JSONArray();
+        List<ProcessRecord> running = BProcessManagerService.get().getRunningProcesses();
+        if (running == null) return states;
+        for (ProcessRecord record : running) {
+            if (record == null || record.bActivityThread == null || !record.bActivityThread.asBinder().isBinderAlive()) {
+                continue;
+            }
+            if (userFilter >= 0 && record.userId != userFilter) continue;
+            String procPkg = record.getPackageName();
+            if (packageFilter != null && !packageFilter.isEmpty()
+                    && !top.niunaijun.blackbox.bridge.hooks.BridgeHookStore.matchesPackage(packageFilter, procPkg)) {
+                continue;
+            }
+            if (SystemClock.elapsedRealtime() >= deadline) break;
+            try {
+                Bundle reply = requestGuest(record, "get_script_state", new JSONObject(), deadline);
+                String json = reply.getString("json");
+                if (json != null) {
+                    states.put(new JSONObject(json));
+                }
+            } catch (Exception ignored) {}
+        }
+        return states;
+    }
+
+    private Bundle listScripts(JSONObject args, long deadline) throws Exception {
+        String filterPkg = args.optString("package_name", "");
+        int filterUser = args.has("user_id") && !args.isNull("user_id") ? args.optInt("user_id", -1) : -1;
+        JSONObject out = top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore.snapshotForApp(this, filterPkg, filterUser);
+        JSONArray live = queryLiveScriptStates(filterPkg, filterUser, deadline);
+        out.put("live_processes", live);
+        boolean restartRequired = false;
+        for (int i = 0; i < live.length(); i++) {
+            JSONObject st = live.optJSONObject(i);
+            if (st != null && st.optBoolean("restart_required")) {
+                restartRequired = true;
+                break;
+            }
+        }
+        out.put("restart_required", restartRequired);
+        return GuestBridgeUi.value(out);
+    }
+
+    private Bundle getScript(JSONObject args, long deadline) throws Exception {
+        String id = args.optString("id", "").trim();
+        JSONObject script = top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore.getScript(this, id);
+        if (script == null) return GuestBridgeUi.error("script_not_found");
+        JSONObject out = new JSONObject().put("script", script);
+        String pkg = script.optString("package_name", "*");
+        out.put("live_processes", queryLiveScriptStates("*".equals(pkg) ? "" : pkg, -1, deadline));
+        return GuestBridgeUi.value(out);
+    }
+
+    private Bundle upsertScript(JSONObject args, ParcelFileDescriptor asset, long deadline) throws Exception {
+        try {
+            byte[] dexBytes = null;
+            if (asset != null) {
+                try (ParcelFileDescriptor.AutoCloseInputStream in = new ParcelFileDescriptor.AutoCloseInputStream(asset);
+                     ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                    byte[] buf = new byte[16 * 1024];
+                    int n;
+                    int total = 0;
+                    while ((n = in.read(buf)) != -1) {
+                        total += n;
+                        if (total > top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore.MAX_DEX_BYTES) {
+                            return GuestBridgeUi.error("artifact_rejected");
+                        }
+                        out.write(buf, 0, n);
+                    }
+                    dexBytes = out.toByteArray();
+                }
+            }
+            JSONObject res = top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore.upsertScript(this, args, dexBytes);
+            String pkg = res.getJSONObject("script").optString("package_name", "*");
+            res.put("reloaded_processes", reloadLiveProcesses(pkg, deadline));
+            log("script.saved");
+            return GuestBridgeUi.value(res);
+        } catch (IllegalArgumentException e) {
+            return GuestBridgeUi.error("invalid_script: " + e.getMessage());
+        }
+    }
+
+    private Bundle setScriptEnabled(JSONObject args, long deadline) throws Exception {
+        try {
+            String id = args.optString("id", "").trim();
+            boolean enabled = args.getBoolean("enabled");
+            JSONObject res = top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore.setScriptEnabled(this, id, enabled);
+            String pkg = res.getJSONObject("script").optString("package_name", "*");
+            res.put("reloaded_processes", reloadLiveProcesses(pkg, deadline));
+            log("script.toggled");
+            return GuestBridgeUi.value(res);
+        } catch (IllegalArgumentException e) {
+            return GuestBridgeUi.error("invalid_script: " + e.getMessage());
+        }
+    }
+
+    private Bundle updateScriptSettings(JSONObject args, long deadline) throws Exception {
+        try {
+            String id = args.optString("id", "").trim();
+            JSONObject settings = args.optJSONObject("settings");
+            JSONObject res = top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore.updateScriptSettings(this, id, settings);
+            String pkg = res.getJSONObject("script").optString("package_name", "*");
+            res.put("reloaded_processes", reloadLiveProcesses(pkg, deadline));
+            log("script.settings_updated");
+            return GuestBridgeUi.value(res);
+        } catch (IllegalArgumentException e) {
+            return GuestBridgeUi.error("invalid_script: " + e.getMessage());
+        }
+    }
+
+    private Bundle deleteScript(JSONObject args, long deadline) throws Exception {
+        try {
+            boolean all = args.optBoolean("all", false);
+            String id = args.optString("id", "").trim();
+            JSONObject existing = all ? null : top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore.getScript(this, id);
+            String pkg = existing != null ? existing.optString("package_name", "*") : "*";
+            JSONObject res = top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore.deleteScript(this, id, all);
+            res.put("reloaded_processes", reloadLiveProcesses(pkg, deadline));
+            log("script.deleted");
+            return GuestBridgeUi.value(res);
+        } catch (IllegalArgumentException e) {
+            return GuestBridgeUi.error("invalid_script: " + e.getMessage());
+        }
+    }
+
+    private Bundle exportScript(JSONObject args) throws Exception {
+        try {
+            String id = args.optString("id", "").trim();
+            return GuestBridgeUi.value(top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore.exportScriptBundle(this, id));
+        } catch (IllegalArgumentException e) {
+            return GuestBridgeUi.error("invalid_script: " + e.getMessage());
+        }
+    }
+
+    private Bundle importScript(JSONObject args, long deadline) throws Exception {
+        try {
+            JSONObject bundle = args.has("bundle") ? args.optJSONObject("bundle") : args;
+            JSONObject res = top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore.importScriptBundle(this, bundle);
+            String pkg = res.getJSONObject("script").optString("package_name", "*");
+            res.put("reloaded_processes", reloadLiveProcesses(pkg, deadline));
+            log("script.imported");
+            return GuestBridgeUi.value(res);
+        } catch (IllegalArgumentException e) {
+            return GuestBridgeUi.error("invalid_script: " + e.getMessage());
+        }
+    }
+
+    private Bundle getScriptStatus(JSONObject args, long deadline) throws Exception {
+        String filterPkg = args.optString("package_name", packageName != null ? packageName : "");
+        int filterUser = args.has("user_id") && !args.isNull("user_id") ? args.optInt("user_id", -1) : -1;
+        JSONArray live = queryLiveScriptStates(filterPkg, filterUser, deadline);
+        JSONObject stored = filterPkg.isEmpty() ? new JSONObject()
+                : top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore.readRuntimeStatus(
+                        this, filterPkg, filterUser >= 0 ? filterUser : Math.max(0, userId));
+        return GuestBridgeUi.value(new JSONObject()
+                .put("available", live.length() > 0 || stored.length() > 0)
+                .put("live_processes", live)
+                .put("last_status", stored));
+    }
+
+    private Bundle reloadScripts(JSONObject args, long deadline) throws Exception {
+        String filterPkg = args.optString("package_name", "");
+        JSONArray reloaded = reloadLiveProcesses(filterPkg, deadline);
+        return GuestBridgeUi.value(new JSONObject().put("reloaded_processes", reloaded));
+    }
+
+    private Bundle restartScriptApp(JSONObject args) throws Exception {
+        String pkg = args.optString("package_name", "").trim();
+        int targetUser = args.optInt("user_id", 0);
+        if (pkg.isEmpty() || !BlackBoxCore.get().isInstalled(pkg, targetUser)) {
+            return GuestBridgeUi.error("virtual_app_not_found");
+        }
+        BlackBoxCore.get().stopPackage(pkg, targetUser);
+        boolean launched = BlackBoxCore.get().launchApk(pkg, targetUser);
+        return GuestBridgeUi.value(new JSONObject().put("restarted", true).put("launched", launched));
     }
 
     private int resolveGmsUserId(JSONObject args) {

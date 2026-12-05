@@ -24,4 +24,10 @@ public interface VMRuntime {
 
     @BMethod
     void setTargetSdkVersion(int int0);
+
+    @BMethod
+    void setProcessPackageName(String String0);
+
+    @BMethod
+    void setProcessDataDirectory(String String0);
 }

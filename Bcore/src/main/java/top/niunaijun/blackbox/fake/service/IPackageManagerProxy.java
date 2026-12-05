@@ -24,6 +24,7 @@ import black.android.app.ContextImpl;
 import black.android.content.pm.BRPackageManager;
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.app.BActivityThread;
+import top.niunaijun.blackbox.core.NativeCore;
 import top.niunaijun.blackbox.core.env.AppSystemEnv;
 import top.niunaijun.blackbox.fake.FakeCore;
 import top.niunaijun.blackbox.fake.hook.BinderInvocationStub;
@@ -87,6 +88,47 @@ public class IPackageManagerProxy extends BinderInvocationStub {
         addMethodHook(new XiaomiSecurityBypass());
     }
 
+    private static boolean isGuestInitiatedCall() {
+        StackTraceElement[] trace = Thread.currentThread().getStackTrace();
+        for (StackTraceElement el : trace) {
+            String cls = el.getClassName();
+            if (cls == null
+                    || cls.startsWith("dalvik.")
+                    || cls.startsWith("java.")
+                    || cls.startsWith("javax.")
+                    || cls.startsWith("sun.")
+                    || cls.startsWith("com.sun.")
+                    || cls.startsWith("jdk.")
+                    || cls.startsWith("libcore.")
+                    || cls.startsWith("android.")
+                    || cls.startsWith("com.android.")
+                    || cls.startsWith("top.niunaijun.blackbox.")
+                    || cls.startsWith("$Proxy")) {
+                continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isSuspiciousPackageProbe(String pkg) {
+        if (pkg == null || pkg.isEmpty()) {
+            return false;
+        }
+        String hostPkg = BlackBoxCore.getHostPkg();
+        if (hostPkg != null && !hostPkg.isEmpty() && pkg.equals(hostPkg)) {
+            return true;
+        }
+        String lower = pkg.toLowerCase(java.util.Locale.US);
+        return lower.contains("blackbox")
+                || lower.contains("virtual")
+                || lower.contains("xposed")
+                || lower.contains("lsposed")
+                || lower.contains("magisk")
+                || lower.contains("frida")
+                || lower.contains("substrate");
+    }
+
     @ProxyMethod("resolveIntent")
     public static class ResolveIntent extends MethodHook {
         @Override
@@ -134,6 +176,11 @@ public class IPackageManagerProxy extends BinderInvocationStub {
 
             PackageInfo packageInfo = BlackBoxCore.getBPackageManager().getPackageInfo(packageName, flags, BlackBoxCore.getUserId());
             if (packageInfo != null) {
+                if (NativeCore.isSfiAuditEnabled() && isGuestInitiatedCall()
+                        && (flags & (PackageManager.GET_SIGNATURES | 0x08000000)) != 0) {
+                    NativeCore.recordJavaAuditEvent("PM_QUERY", "JAVA", packageName, "SPOOFED",
+                            "getPackageInfo_signature_query,flags=" + flags);
+                }
                 boolean bridgePermPolicy = top.niunaijun.blackbox.bridge.BridgePolicy.isTestUser(BActivityThread.getUserId())
                         && top.niunaijun.blackbox.bridge.GuestBridgePlugins.hasPermissionPolicy();
                 if (packageInfo.requestedPermissions != null && packageInfo.requestedPermissionsFlags != null) {
@@ -164,6 +211,13 @@ public class IPackageManagerProxy extends BinderInvocationStub {
                     top.niunaijun.blackbox.core.IOCore.spoofApplicationInfo(packageInfo.applicationInfo);
                 }
                 return packageInfo;
+            }
+            if (packageName != null && isSuspiciousPackageProbe(packageName)) {
+                if (NativeCore.isSfiAuditEnabled() && isGuestInitiatedCall()) {
+                    NativeCore.recordJavaAuditEvent("PM_QUERY", "JAVA", packageName, "BLOCKED",
+                            "getPackageInfo_host_or_vm_probe,flags=" + flags);
+                }
+                return null;
             }
             if (AppSystemEnv.isOpenPackage(packageName)) {
                 return method.invoke(who, args);
@@ -266,6 +320,14 @@ public class IPackageManagerProxy extends BinderInvocationStub {
                     top.niunaijun.blackbox.core.IOCore.spoofApplicationInfo(ai);
                 }
             }
+            if (NativeCore.isSfiAuditEnabled() && isGuestInitiatedCall()) {
+                NativeCore.recordJavaAuditEvent(
+                        "PM_QUERY",
+                        "JAVA",
+                        "getInstalledApplications",
+                        "SPOOFED",
+                        "flags=" + flags + ",count=" + (installedApplications == null ? 0 : installedApplications.size()));
+            }
             return ParceledListSliceCompat.create(installedApplications);
         }
     }
@@ -286,6 +348,14 @@ public class IPackageManagerProxy extends BinderInvocationStub {
                     }
                 }
             }
+            if (NativeCore.isSfiAuditEnabled() && isGuestInitiatedCall()) {
+                NativeCore.recordJavaAuditEvent(
+                        "PM_QUERY",
+                        "JAVA",
+                        "getInstalledPackages",
+                        "SPOOFED",
+                        "flags=" + flags + ",count=" + (installedPackages == null ? 0 : installedPackages.size()));
+            }
             return ParceledListSliceCompat.create(installedPackages);
         }
     }
@@ -298,8 +368,6 @@ public class IPackageManagerProxy extends BinderInvocationStub {
 
             int flags = MethodParameterUtils.toInt(args[1]);
 
-
-
             ApplicationInfo applicationInfo = BlackBoxCore.getBPackageManager().getApplicationInfo(packageName, flags, BlackBoxCore.getUserId());
             if (applicationInfo != null) {
                 if (top.niunaijun.blackbox.core.IOCore.get().isRedirectEnabled()
@@ -307,6 +375,13 @@ public class IPackageManagerProxy extends BinderInvocationStub {
                     top.niunaijun.blackbox.core.IOCore.spoofApplicationInfo(applicationInfo);
                 }
                 return applicationInfo;
+            }
+            if (isSuspiciousPackageProbe(packageName)) {
+                if (NativeCore.isSfiAuditEnabled() && isGuestInitiatedCall()) {
+                    NativeCore.recordJavaAuditEvent(
+                            "PM_QUERY", "JAVA", packageName, "BLOCKED", "getApplicationInfo_probe,flags=" + flags);
+                }
+                return null;
             }
             if (AppSystemEnv.isOpenPackage(packageName)) {
                 return method.invoke(who, args);
@@ -369,6 +444,30 @@ public class IPackageManagerProxy extends BinderInvocationStub {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             MethodParameterUtils.replaceFirstAppPkg(args);
+            return method.invoke(who, args);
+        }
+    }
+
+    @ProxyMethod("getInstallerPackageName")
+    public static class GetInstallerPackageName extends MethodHook {
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            String target = (args != null && args.length > 0 && args[0] instanceof String) ? (String) args[0] : "";
+            if (NativeCore.isSfiAuditEnabled() && isGuestInitiatedCall()) {
+                NativeCore.recordJavaAuditEvent("PM_QUERY", "JAVA", target, "ALLOWED", "getInstallerPackageName");
+            }
+            return method.invoke(who, args);
+        }
+    }
+
+    @ProxyMethod("getInstallSourceInfo")
+    public static class GetInstallSourceInfo extends MethodHook {
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            String target = (args != null && args.length > 0 && args[0] instanceof String) ? (String) args[0] : "";
+            if (NativeCore.isSfiAuditEnabled() && isGuestInitiatedCall()) {
+                NativeCore.recordJavaAuditEvent("PM_QUERY", "JAVA", target, "ALLOWED", "getInstallSourceInfo");
+            }
             return method.invoke(who, args);
         }
     }

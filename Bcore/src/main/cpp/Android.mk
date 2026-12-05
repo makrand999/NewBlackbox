@@ -38,14 +38,25 @@ Hook/FileSystemHook.cpp \
 Hook/LinkerHook.cpp \
 Hook/PltHook.cpp \
 Hook/SeccompHook.cpp \
+Hook/FaultTripwire.cpp \
 Hook/StackTraceHook.cpp \
 Utils/HexDump.cpp \
 Utils/AntiDetection.cpp \
+Utils/SfiAudit.cpp \
 Hook/VMClassLoaderHook.cpp \
 Hook/UnixFileSystemHook.cpp \
 Hook/BinderHook.cpp \
 Hook/BaseHook.cpp \
-JniHook/JniHook.cpp
+Hook/ScriptNativeHook.cpp \
+JniHook/JniHook.cpp \
+JniHook/ArtJavaHook.cpp
+
+ifeq ($(TARGET_ARCH_ABI),arm64-v8a)
+LOCAL_SRC_FILES += JniHook/art_hook_trampoline_arm64.S
+endif
+ifeq ($(TARGET_ARCH_ABI),armeabi-v7a)
+LOCAL_SRC_FILES += JniHook/art_hook_trampoline_arm32.S
+endif
 
 LOCAL_C_INCLUDES += $(LOCAL_PATH)
 LOCAL_CFLAGS += -Wno-error=format-security -fvisibility=hidden -ffunction-sections -fdata-sections -w -std=c++17

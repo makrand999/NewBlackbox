@@ -4,6 +4,11 @@
 
 
     <item
+            android:id="@+id/main_scripts"
+            android:title="@string/script_manager"
+            app:showAsAction="never" />
+
+    <item
             android:id="@+id/main_setting"
             android:title="@string/setting"
             app:showAsAction="never" />

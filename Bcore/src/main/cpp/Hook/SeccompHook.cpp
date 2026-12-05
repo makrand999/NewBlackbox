@@ -1,9 +1,11 @@
 #include "SeccompHook.h"
+#include "FaultTripwire.h"
 #include "IO.h"
 #include "Log.h"
 #include "PltHook.h"
 #include "Utils/AntiDetection.h"
 #include "Utils/RawSyscall.h"
+#include "Utils/SfiAudit.h"
 
 #include <atomic>
 #include <cstddef>
@@ -45,6 +47,44 @@ bool g_seccomp_active = false;
 struct sigaction g_prev_sigsys{};
 std::atomic<bool> g_has_prev_sigsys{false};
 
+thread_local uint32_t t_trusted_gate_depth = 0;
+thread_local bool t_in_sigsys = false;
+
+struct ExecRange {
+    uintptr_t start;
+    uintptr_t end;
+};
+
+ExecRange g_libc_ranges[8]{};
+std::atomic<size_t> g_libc_range_count{0};
+
+uintptr_t stripPacPtr(uintptr_t ptr) {
+#if defined(__aarch64__)
+    if ((ptr & (1ULL << 55)) == 0) {
+        return ptr & 0x0000FFFFFFFFFFFFULL;
+    }
+#endif
+    return ptr;
+}
+
+bool isPcInLibc(uintptr_t pc) {
+    pc = stripPacPtr(pc);
+    size_t count = g_libc_range_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < count; ++i) {
+        if (pc >= g_libc_ranges[i].start && pc < g_libc_ranges[i].end) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct CallerContext {
+    uintptr_t callerPc;
+    uintptr_t lr;
+    uintptr_t fp;
+    uintptr_t sp;
+};
+
 int new_sigaction(int signum, const struct sigaction *act, struct sigaction *oldact) {
     if (g_seccomp_active && signum == SIGSYS) {
         if (oldact) {
@@ -52,6 +92,11 @@ int new_sigaction(int signum, const struct sigaction *act, struct sigaction *old
         }
         return 0;
     }
+    if (signum == SIGSEGV && FaultTripwire::isActive()) {
+        return FaultTripwire::handleGuestSigaction(
+                act, oldact, reinterpret_cast<uintptr_t>(__builtin_return_address(0)), false);
+    }
+    SeccompHook::ScopedTrustedGate gate;
     return orig_sigaction ? orig_sigaction(signum, act, oldact) : -1;
 }
 
@@ -62,13 +107,13 @@ int new_sigaction64(int signum, const struct sigaction64 *act, struct sigaction6
         }
         return 0;
     }
+    if (signum == SIGSEGV && FaultTripwire::isActive()) {
+        return FaultTripwire::handleGuestSigaction64(
+                act, oldact, reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+    }
+    SeccompHook::ScopedTrustedGate gate;
     return orig_sigaction64 ? orig_sigaction64(signum, act, oldact) : -1;
 }
-
-struct ExecRange {
-    uintptr_t start;
-    uintptr_t end;
-};
 
 bool isNativeArmDevice() {
     struct utsname u{};
@@ -122,12 +167,13 @@ bool parseHexAddr(const char *s, size_t len, uintptr_t &out, size_t &consumed) {
     return true;
 }
 
-std::vector<ExecRange> collectTrustedExecRanges() {
-    std::vector<ExecRange> ranges;
+void collectTrustedExecRanges(std::vector<ExecRange> &coreRanges, std::vector<ExecRange> &libcRanges) {
+    coreRanges.clear();
+    libcRanges.clear();
     int fd = static_cast<int>(RawSyscall::syscall6(
             __NR_openat, AT_FDCWD, reinterpret_cast<long>("/proc/self/maps"), O_RDONLY | O_CLOEXEC, 0));
     if (fd < 0) {
-        return ranges;
+        return;
     }
 
     char readBuf[4096];
@@ -135,8 +181,15 @@ std::vector<ExecRange> collectTrustedExecRanges() {
     size_t linePos = 0;
     bool skipLong = false;
 
+    auto appendMerged = [](std::vector<ExecRange> &dst, size_t maxCount, uintptr_t start, uintptr_t end) {
+        if (!dst.empty() && dst.back().end == start) {
+            dst.back().end = end;
+        } else if (dst.size() < maxCount) {
+            dst.push_back(ExecRange{start, end});
+        }
+    };
+
     auto handleLine = [&](const char *line, size_t len) {
-        if (ranges.size() >= 16) return;
         const char *sp = static_cast<const char *>(memchr(line, ' ', len));
         if (!sp || static_cast<size_t>(sp + 4 - line) > len) return;
         if (sp[3] != 'x') return;
@@ -144,10 +197,11 @@ std::vector<ExecRange> collectTrustedExecRanges() {
         const char *slash = static_cast<const char *>(memchr(line, '/', len));
         if (!slash) return;
         size_t pathLen = len - static_cast<size_t>(slash - line);
-        if (!endsWithPathComponent(slash, pathLen, "libc.so")
-                && !endsWithPathComponent(slash, pathLen, "libblackbox.so")
-                && !endsWithPathComponent(slash, pathLen, "linker64")
-                && !endsWithPathComponent(slash, pathLen, "linker")) {
+        bool isCore = endsWithPathComponent(slash, pathLen, "libblackbox.so")
+                || endsWithPathComponent(slash, pathLen, "linker64")
+                || endsWithPathComponent(slash, pathLen, "linker");
+        bool isLibc = !isCore && endsWithPathComponent(slash, pathLen, "libc.so");
+        if (!isCore && !isLibc) {
             return;
         }
         uintptr_t start = 0;
@@ -156,10 +210,10 @@ std::vector<ExecRange> collectTrustedExecRanges() {
         if (!parseHexAddr(line, len, start, c1) || c1 >= len || line[c1] != '-') return;
         if (!parseHexAddr(line + c1 + 1, len - (c1 + 1), end, c2) || end <= start) return;
 
-        if (!ranges.empty() && ranges.back().end == start) {
-            ranges.back().end = end;
+        if (isCore) {
+            appendMerged(coreRanges, 12, start, end);
         } else {
-            ranges.push_back(ExecRange{start, end});
+            appendMerged(libcRanges, 8, start, end);
         }
     };
 
@@ -186,7 +240,6 @@ std::vector<ExecRange> collectTrustedExecRanges() {
         handleLine(lineBuf, linePos);
     }
     RawSyscall::syscall6(__NR_close, fd);
-    return ranges;
 }
 
 enum class CopyPathStatus {
@@ -378,15 +431,129 @@ SeccompAtStatus prepareAtPath(
         return SeccompAtStatus::kBlocked;
     }
     const char *mapped = IO::redirectPathSafe(full, scratch, sizeof(scratch));
-    effPtrOut = (mapped != full)
-            ? reinterpret_cast<long>(mapped)
-            : reinterpret_cast<long>(localPath);
+    if (mapped != full) {
+        effPtrOut = reinterpret_cast<long>(mapped);
+    } else if (full != localPath && strstr(localPath, "..") != nullptr) {
+        effPtrOut = reinterpret_cast<long>(full);
+    } else {
+        effPtrOut = reinterpret_cast<long>(localPath);
+    }
     return SeccompAtStatus::kOk;
+}
+
+bool isProcSelinuxAttrPath(const char *path) {
+    return path != nullptr
+            && strncmp(path, "/proc/", 6) == 0
+            && strstr(path, "/attr/") != nullptr;
+}
+
+SfiCategory classifyAuditPathCategory(const char *path) {
+    if (!path) return SfiCategory::kHostPathProbe;
+    if (strncmp(path, "/proc/", 6) == 0) {
+        if (strstr(path, "/maps") || strstr(path, "/smaps") || strstr(path, "/numa_maps")) {
+            return SfiCategory::kProcMaps;
+        }
+        if (strstr(path, "/mem")) {
+            return SfiCategory::kProcMem;
+        }
+        if (isProcSelinuxAttrPath(path)) {
+            return SfiCategory::kSelinuxAttr;
+        }
+        return SfiCategory::kProcInfo;
+    }
+    return SfiCategory::kHostPathProbe;
+}
+
+void auditBypassIfUntrusted(SfiLayer layer, long nr, uintptr_t callerPc, const char *target) {
+    if (!SfiAudit::isEnabled() || SfiAudit::isCallerSystemOrHost(callerPc)) {
+        return;
+    }
+    if (layer == SfiLayer::kSeccompRawSvc) {
+        SfiAudit::recordEvent(
+                layer, SfiCategory::kHookBypass, SfiAction::kIntercepted,
+                SfiSeverity::kBypass, callerPc, nr, 0, 0, target ? target : "", "raw_svc_bypass");
+    } else if (layer == SfiLayer::kSeccompLibcBypass) {
+        SfiAudit::recordEvent(
+                layer, SfiCategory::kHookBypass, SfiAction::kIntercepted,
+                SfiSeverity::kBypass, callerPc, nr, 0, 0, target ? target : "", "silent_libc_bypass");
+    }
+}
+
+void auditPathSyscall(
+        SfiLayer layer,
+        long nr,
+        const CallerContext &ctx,
+        const char *checkPath,
+        SeccompAtStatus st,
+        long effPtr,
+        const char *localPath) {
+    if (!SfiAudit::isEnabled() || SfiAudit::isCallerSystemOrHost(ctx.callerPc)) {
+        return;
+    }
+    auditBypassIfUntrusted(layer, nr, ctx.callerPc, checkPath);
+    if (checkPath && IO::containsHostLeakMarker(checkPath)) {
+        SfiAudit::recordCriticalHostLeak(
+                layer, nr, ctx.callerPc, ctx.lr, ctx.fp, ctx.sp, checkPath, "guest_passed_host_path");
+    }
+    if (st == SeccompAtStatus::kBlocked) {
+        SfiCategory cat = classifyAuditPathCategory(checkPath);
+        SfiSeverity sev = (cat == SfiCategory::kProcMem) ? SfiSeverity::kRawMemFault : SfiSeverity::kProbe;
+        SfiAudit::recordEvent(layer, cat, SfiAction::kBlocked, sev, ctx.callerPc, nr, 0, 0, checkPath, "blocked_path");
+    } else if (st == SeccompAtStatus::kOk && checkPath && strncmp(checkPath, "/proc/", 6) == 0
+            && effPtr != reinterpret_cast<long>(localPath)) {
+        SfiAudit::recordEvent(
+                layer,
+                classifyAuditPathCategory(checkPath),
+                SfiAction::kSpoofed,
+                SfiSeverity::kProbe,
+                ctx.callerPc,
+                nr,
+                0,
+                0,
+                checkPath,
+                "proc_spoofed");
+    } else if (st == SeccompAtStatus::kOk && isProcSelinuxAttrPath(checkPath)) {
+        SfiAudit::recordEvent(
+                layer,
+                SfiCategory::kSelinuxAttr,
+                SfiAction::kAllowed,
+                SfiSeverity::kProbe,
+                ctx.callerPc,
+                nr,
+                0,
+                0,
+                checkPath,
+                "proc_selinux_attr");
+    }
+}
+
+bool readFdLinkSafe(int fd, char *out, size_t cap) {
+    if (fd < 0 || !out || cap == 0) return false;
+    char linkPath[64];
+    int pos = 0;
+    const char *prefix = "/proc/self/fd/";
+    while (*prefix) linkPath[pos++] = *prefix++;
+    unsigned long v = static_cast<unsigned long>(fd);
+    char rev[16];
+    int n = 0;
+    do {
+        rev[n++] = static_cast<char>('0' + (v % 10));
+        v /= 10;
+    } while (v > 0 && n < 16);
+    while (n > 0) linkPath[pos++] = rev[--n];
+    linkPath[pos] = '\0';
+
+    long r = RawSyscall::syscall6(__NR_readlinkat, AT_FDCWD, reinterpret_cast<long>(linkPath),
+                                  reinterpret_cast<long>(out), static_cast<long>(cap - 1));
+    if (r <= 0) return false;
+    out[r] = '\0';
+    return true;
 }
 
 long handleSimplePathAt(
         long nr, long a0, long a1, long a2, long a3, long a4, long a5,
-        bool checkBlock, char (&localPath)[PATH_MAX], char (&resolvedBuf)[PATH_MAX], char (&scratch)[PATH_MAX]) {
+        bool checkBlock, char (&localPath)[PATH_MAX], char (&resolvedBuf)[PATH_MAX], char (&scratch)[PATH_MAX],
+        const CallerContext &ctx, SfiLayer layer) {
     long effPtr = a1;
     const char *checkPath = nullptr;
     int blockedErr = 0;
@@ -397,6 +564,7 @@ long handleSimplePathAt(
     if (st == SeccompAtStatus::kFault) {
         return -EFAULT;
     }
+    auditPathSyscall(layer, nr, ctx, checkPath, st, effPtr, localPath);
     if (st == SeccompAtStatus::kBlocked) {
         return -blockedErr;
     }
@@ -404,7 +572,10 @@ long handleSimplePathAt(
 }
 
 __attribute__((noinline))
-long handleTrappedSyscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+long handleTrappedSyscall(
+        long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+        const CallerContext &ctx, SfiLayer layer) {
+    uintptr_t callerPc = ctx.callerPc;
     char localPath[PATH_MAX];
     char resolvedBuf[PATH_MAX];
     char scratch[PATH_MAX];
@@ -421,7 +592,8 @@ long handleTrappedSyscall(long nr, long a0, long a1, long a2, long a3, long a4, 
 #ifdef __NR_faccessat2
         case __NR_faccessat2:
 #endif
-            return handleSimplePathAt(nr, a0, a1, a2, a3, a4, a5, true, localPath, resolvedBuf, scratch);
+            return handleSimplePathAt(
+                    nr, a0, a1, a2, a3, a4, a5, true, localPath, resolvedBuf, scratch, ctx, layer);
 
 #if defined(__NR_newfstatat)
         case __NR_newfstatat:
@@ -434,6 +606,7 @@ long handleTrappedSyscall(long nr, long a0, long a1, long a2, long a3, long a4, 
                     localPath, resolvedBuf, scratch, true,
                     effPtr, checkPath, blockedErr);
             if (st == SeccompAtStatus::kFault) return -EFAULT;
+            auditPathSyscall(layer, nr, ctx, checkPath, st, effPtr, localPath);
             if (st == SeccompAtStatus::kBlocked) return -blockedErr;
             long ret = RawSyscall::syscall6(nr, a0, effPtr, a2, a3, a4, a5);
             if (ret == 0 && a2 != 0) {
@@ -456,6 +629,7 @@ long handleTrappedSyscall(long nr, long a0, long a1, long a2, long a3, long a4, 
                     localPath, resolvedBuf, scratch, true,
                     effPtr, checkPath, blockedErr);
             if (st == SeccompAtStatus::kFault) return -EFAULT;
+            auditPathSyscall(layer, nr, ctx, checkPath, st, effPtr, localPath);
             if (st == SeccompAtStatus::kBlocked) return -blockedErr;
             long ret = RawSyscall::syscall6(nr, a0, effPtr, a2, a3, a4, a5);
             if (ret == 0 && a4 != 0) {
@@ -478,6 +652,7 @@ long handleTrappedSyscall(long nr, long a0, long a1, long a2, long a3, long a4, 
                     localPath, resolvedBuf, scratch, true,
                     effPtr, checkPath, blockedErr);
             if (st == SeccompAtStatus::kFault) return -EFAULT;
+            auditPathSyscall(layer, nr, ctx, checkPath, st, effPtr, localPath);
             if (st == SeccompAtStatus::kBlocked) return -blockedErr;
             long ret = RawSyscall::syscall6(nr, a0, effPtr, a2, a3, a4, a5);
             if (ret > 0 && a2 != 0 && a3 > 0) {
@@ -519,7 +694,8 @@ long handleTrappedSyscall(long nr, long a0, long a1, long a2, long a3, long a4, 
         }
         case __NR_mkdirat:
         case __NR_unlinkat:
-            return handleSimplePathAt(nr, a0, a1, a2, a3, a4, a5, false, localPath, resolvedBuf, scratch);
+            return handleSimplePathAt(
+                    nr, a0, a1, a2, a3, a4, a5, false, localPath, resolvedBuf, scratch, ctx, layer);
 
         case __NR_renameat:
 #ifdef __NR_renameat2
@@ -583,12 +759,44 @@ long handleTrappedSyscall(long nr, long a0, long a1, long a2, long a3, long a4, 
             return ret;
         }
         case __NR_mincore: {
+            auditBypassIfUntrusted(layer, nr, callerPc, "mincore");
             if (IO::overlapsHiddenRange(static_cast<uintptr_t>(a0), static_cast<size_t>(a1))) {
+                SfiAudit::recordEvent(
+                        layer, SfiCategory::kMemProbeSyscall, SfiAction::kBlocked,
+                        SfiSeverity::kRawMemFault, callerPc, nr,
+                        static_cast<uintptr_t>(a0), static_cast<size_t>(a1), "mincore", "overlaps_hidden");
                 return -ENOMEM;
+            }
+            if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+                SfiAudit::recordEvent(
+                        layer, SfiCategory::kMemProbeSyscall, SfiAction::kAllowed,
+                        SfiSeverity::kProbe, callerPc, nr,
+                        static_cast<uintptr_t>(a0), static_cast<size_t>(a1), "mincore", "mem_probe");
+            }
+            return RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
+        }
+        case __NR_msync:
+        case __NR_madvise:
+        case __NR_mlock: {
+            const char *name = (nr == __NR_msync) ? "msync" : (nr == __NR_madvise ? "madvise" : "mlock");
+            auditBypassIfUntrusted(layer, nr, callerPc, name);
+            if (IO::overlapsHiddenRange(static_cast<uintptr_t>(a0), static_cast<size_t>(a1))) {
+                SfiAudit::recordEvent(
+                        layer, SfiCategory::kMemProbeSyscall, SfiAction::kBlocked,
+                        SfiSeverity::kRawMemFault, callerPc, nr,
+                        static_cast<uintptr_t>(a0), static_cast<size_t>(a1), name, "overlaps_hidden");
+                return -ENOMEM;
+            }
+            if (SfiAudit::isEnabled() && a0 != 0 && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+                SfiAudit::recordEvent(
+                        layer, SfiCategory::kMemProbeSyscall, SfiAction::kAllowed,
+                        SfiSeverity::kProbe, callerPc, nr,
+                        static_cast<uintptr_t>(a0), static_cast<size_t>(a1), name, "mem_probe");
             }
             return RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
         }
         case __NR_process_vm_readv: {
+            auditBypassIfUntrusted(layer, nr, callerPc, "process_vm_readv");
             pid_t targetPid = static_cast<pid_t>(a0);
             bool selfTarget = (targetPid == getpid() || targetPid == static_cast<pid_t>(RawSyscall::syscall6(__NR_gettid)));
             unsigned long riovCnt = static_cast<unsigned long>(a4);
@@ -607,16 +815,195 @@ long handleTrappedSyscall(long nr, long a0, long a1, long a2, long a3, long a4, 
                         return -EFAULT;
                     }
                     for (size_t i = 0; i < batchCount; ++i) {
-                        if (IO::overlapsHiddenRange(reinterpret_cast<uintptr_t>(iovBatch[i].iov_base), iovBatch[i].iov_len)) {
+                        uintptr_t rAddr = reinterpret_cast<uintptr_t>(iovBatch[i].iov_base);
+                        size_t rLen = iovBatch[i].iov_len;
+                        if (IO::overlapsHiddenRange(rAddr, rLen)) {
+                            SfiAudit::recordEvent(
+                                    layer, SfiCategory::kMemProbeSyscall, SfiAction::kBlocked,
+                                    SfiSeverity::kRawMemFault, callerPc, nr,
+                                    rAddr, rLen, "process_vm_readv", "overlaps_hidden");
                             return -EFAULT;
                         }
                     }
                     checked += batchCount;
                 }
             }
+            if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+                SfiAudit::recordEvent(
+                        layer, SfiCategory::kMemProbeSyscall, SfiAction::kAllowed,
+                        SfiSeverity::kProbe, callerPc, nr,
+                        0, 0, "process_vm_readv", "mem_probe");
+            }
             return RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
         }
+        case __NR_getdents64: {
+            if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+                char fdTarget[256];
+                if (readFdLinkSafe(static_cast<int>(a0), fdTarget, sizeof(fdTarget))) {
+                    if (strcmp(fdTarget, "/proc") == 0
+                            || (strncmp(fdTarget, "/proc/", 6) == 0
+                                && (strstr(fdTarget, "/fd") != nullptr || strstr(fdTarget, "/map_files") != nullptr))) {
+                        SfiAudit::recordEvent(
+                                layer, SfiCategory::kProcEnum, SfiAction::kAllowed,
+                                SfiSeverity::kProbe, callerPc, nr, 0, 0, fdTarget, "getdents64_proc");
+                    }
+                }
+            }
+            return RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
+        }
+        case __NR_prctl: {
+            int opt = static_cast<int>(a0);
+            if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+                if (opt == PR_GET_SECCOMP || opt == PR_GET_NO_NEW_PRIVS) {
+                    auditBypassIfUntrusted(
+                            layer, nr, callerPc, opt == PR_GET_SECCOMP ? "PR_GET_SECCOMP" : "PR_GET_NO_NEW_PRIVS");
+                    SfiAudit::recordEvent(
+                            layer, SfiCategory::kVmPrctlProbe, SfiAction::kSpoofed,
+                            SfiSeverity::kProbe, callerPc, nr, static_cast<uintptr_t>(opt), 0,
+                            opt == PR_GET_SECCOMP ? "PR_GET_SECCOMP" : "PR_GET_NO_NEW_PRIVS",
+                            "prctl_spoofed");
+                    return 0;
+                }
+                if (opt == PR_GET_NAME || opt == PR_GET_DUMPABLE) {
+                    auditBypassIfUntrusted(
+                            layer, nr, callerPc, opt == PR_GET_NAME ? "PR_GET_NAME" : "PR_GET_DUMPABLE");
+                    SfiAudit::recordEvent(
+                            layer, SfiCategory::kVmPrctlProbe, SfiAction::kAllowed,
+                            SfiSeverity::kProbe, callerPc, nr, static_cast<uintptr_t>(opt), 0,
+                            opt == PR_GET_NAME ? "PR_GET_NAME" : "PR_GET_DUMPABLE",
+                            "prctl_probe");
+                }
+            }
+            return RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
+        }
+        case __NR_write: {
+            if (SfiAudit::isEnabled() && a2 > 0
+                    && IO::overlapsHiddenRange(static_cast<uintptr_t>(a1), static_cast<size_t>(a2))) {
+                SfiAudit::recordEvent(
+                        layer, SfiCategory::kRawMemoryScan, SfiAction::kBlocked,
+                        SfiSeverity::kRawMemFault, callerPc, nr,
+                        static_cast<uintptr_t>(a1), static_cast<size_t>(a2),
+                        "write_probe", "raw_write_probe");
+                return -EFAULT;
+            }
+            return RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
+        }
+        case __NR_pread64: {
+            if (SfiAudit::isEnabled() && a0 >= 0) {
+                char fdTarget[256];
+                if (readFdLinkSafe(static_cast<int>(a0), fdTarget, sizeof(fdTarget))) {
+                    size_t len = strlen(fdTarget);
+                    if (strncmp(fdTarget, "/proc/", 6) == 0 && len >= 4 && memcmp(fdTarget + len - 4, "/mem", 4) == 0) {
+                        SfiAudit::recordEvent(
+                                layer, SfiCategory::kProcMem, SfiAction::kBlocked,
+                                SfiSeverity::kRawMemFault, callerPc, nr,
+                                static_cast<uintptr_t>(a3), static_cast<size_t>(a2),
+                                fdTarget, "pread_proc_mem");
+                        return -EACCES;
+                    }
+                }
+            }
+            return RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
+        }
+#ifdef __NR_getppid
+        case __NR_getppid: {
+            if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+                auditBypassIfUntrusted(layer, nr, callerPc, "getppid");
+                SfiAudit::recordEvent(
+                        layer, SfiCategory::kProcessParent, SfiAction::kAllowed,
+                        SfiSeverity::kProbe, callerPc, nr, 0, 0, "getppid", "getppid_probe");
+            }
+            return RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
+        }
+#endif
+#ifdef __NR_getxattr
+        case __NR_getxattr:
+#endif
+#ifdef __NR_lgetxattr
+        case __NR_lgetxattr:
+#endif
+#if defined(__NR_getxattr) || defined(__NR_lgetxattr)
+        {
+            long effPathPtr = a0;
+            SeccompAtStatus st = prepareAtPath(
+                    AT_FDCWD, static_cast<uintptr_t>(a0),
+                    localPath, resolvedBuf, scratch, true,
+                    effPathPtr, checkPath, blockedErr);
+            if (st == SeccompAtStatus::kFault) return -EFAULT;
+            if (st == SeccompAtStatus::kBlocked) {
+                auditPathSyscall(layer, nr, ctx, checkPath, st, effPathPtr, localPath);
+                return -blockedErr;
+            }
+            if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+                char attrName[128];
+                if (copyUserPath(static_cast<uintptr_t>(a1), attrName, sizeof(attrName)) == CopyPathStatus::kOk
+                        && strncmp(attrName, "security.", 9) == 0) {
+                    auditBypassIfUntrusted(layer, nr, callerPc, attrName);
+                    SfiAudit::recordEvent(
+                            layer, SfiCategory::kSelinuxAttr, SfiAction::kAllowed,
+                            SfiSeverity::kProbe, callerPc, nr, 0, 0,
+                            checkPath ? checkPath : attrName, "getxattr_security");
+                }
+            }
+            return RawSyscall::syscall6(nr, effPathPtr, a1, a2, a3, a4, a5);
+        }
+#endif
+#ifdef __NR_fgetxattr
+        case __NR_fgetxattr: {
+            if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+                char attrName[128];
+                if (copyUserPath(static_cast<uintptr_t>(a1), attrName, sizeof(attrName)) == CopyPathStatus::kOk
+                        && strncmp(attrName, "security.", 9) == 0) {
+                    auditBypassIfUntrusted(layer, nr, callerPc, attrName);
+                    SfiAudit::recordEvent(
+                            layer, SfiCategory::kSelinuxAttr, SfiAction::kAllowed,
+                            SfiSeverity::kProbe, callerPc, nr, 0, 0, attrName, "fgetxattr_security");
+                }
+            }
+            return RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
+        }
+#endif
+#ifdef __NR_statfs
+        case __NR_statfs:
+#endif
+#ifdef __NR_statfs64
+        case __NR_statfs64:
+#endif
+#if defined(__NR_statfs) || defined(__NR_statfs64)
+        {
+            long effPathPtr = a0;
+            SeccompAtStatus st = prepareAtPath(
+                    AT_FDCWD, static_cast<uintptr_t>(a0),
+                    localPath, resolvedBuf, scratch, true,
+                    effPathPtr, checkPath, blockedErr);
+            if (st == SeccompAtStatus::kFault) return -EFAULT;
+            if (st == SeccompAtStatus::kBlocked) {
+                auditPathSyscall(layer, nr, ctx, checkPath, st, effPathPtr, localPath);
+                return -blockedErr;
+            }
+            if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+                bool redirected = (effPathPtr != reinterpret_cast<long>(localPath));
+                auditBypassIfUntrusted(layer, nr, callerPc, checkPath);
+                SfiAudit::recordEvent(
+                        layer, SfiCategory::kStatfsProbe,
+                        redirected ? SfiAction::kSpoofed : SfiAction::kAllowed,
+                        SfiSeverity::kProbe, callerPc, nr, 0, 0,
+                        checkPath ? checkPath : localPath, "statfs_probe");
+            }
+            return RawSyscall::syscall6(nr, effPathPtr, a1, a2, a3, a4, a5);
+        }
+#endif
         case __NR_rt_sigaction: {
+            if (static_cast<int>(a0) == SIGSEGV && FaultTripwire::isActive()
+                    && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+                auditBypassIfUntrusted(layer, nr, callerPc, "rt_sigaction_SIGSEGV");
+                return FaultTripwire::handleGuestRtSigaction(
+                        static_cast<uintptr_t>(a1),
+                        static_cast<uintptr_t>(a2),
+                        static_cast<size_t>(a3),
+                        callerPc,
+                        layer == SfiLayer::kSeccompRawSvc);
+            }
             if (static_cast<int>(a0) == SIGSYS) {
                 size_t sigsetSz = (a3 > 0 && static_cast<unsigned long>(a3) <= 16)
                         ? static_cast<size_t>(a3)
@@ -661,6 +1048,7 @@ void forwardNonSeccompSigsys(int sig, siginfo_t *info, void *uctx) {
     struct sigaction dfl{};
     dfl.sa_handler = SIG_DFL;
     sigemptyset(&dfl.sa_mask);
+    SeccompHook::ScopedTrustedGate gate;
     if (orig_sigaction) {
         orig_sigaction(SIGSYS, &dfl, nullptr);
     } else {
@@ -675,6 +1063,29 @@ void forwardNonSeccompSigsys(int sig, siginfo_t *info, void *uctx) {
     RawSyscall::syscall6(__NR_tgkill, pid, tid, SIGSYS);
 }
 
+uintptr_t resolveExternalFromLibc(uintptr_t lr, uintptr_t fp, uintptr_t sp) {
+    uintptr_t cand = stripPacPtr(lr);
+    if (cand != 0 && !isPcInLibc(cand)) {
+        return cand;
+    }
+    uintptr_t curFp = stripPacPtr(fp);
+    uintptr_t floor = sp != 0 ? sp : curFp;
+    for (int i = 0; i < 6 && curFp != 0; ++i) {
+        if ((curFp & (sizeof(uintptr_t) - 1)) != 0) break;
+        if (curFp < floor || curFp >= floor + 128 * 1024) break;
+        uintptr_t pair[2]{};
+        if (!readUserBytes(curFp, pair, sizeof(pair))) break;
+        uintptr_t savedLr = stripPacPtr(pair[1]);
+        if (savedLr != 0 && !isPcInLibc(savedLr)) {
+            return savedLr;
+        }
+        uintptr_t nextFp = stripPacPtr(pair[0]);
+        if (nextFp <= curFp) break;
+        curFp = nextFp;
+    }
+    return cand;
+}
+
 void sigsysHandler(int sig, siginfo_t *info, void *uctx) {
     if (!info || info->si_code != SYS_SECCOMP || !uctx) {
         forwardNonSeccompSigsys(sig, info, uctx);
@@ -683,30 +1094,117 @@ void sigsysHandler(int sig, siginfo_t *info, void *uctx) {
     auto *uc = reinterpret_cast<ucontext_t *>(uctx);
 #if defined(__aarch64__)
     long nr = static_cast<long>(uc->uc_mcontext.regs[8]);
-    long ret = handleTrappedSyscall(
-            nr,
-            static_cast<long>(uc->uc_mcontext.regs[0]),
-            static_cast<long>(uc->uc_mcontext.regs[1]),
-            static_cast<long>(uc->uc_mcontext.regs[2]),
-            static_cast<long>(uc->uc_mcontext.regs[3]),
-            static_cast<long>(uc->uc_mcontext.regs[4]),
-            static_cast<long>(uc->uc_mcontext.regs[5]));
-    uc->uc_mcontext.regs[0] = static_cast<uint64_t>(ret);
+    long a0 = static_cast<long>(uc->uc_mcontext.regs[0]);
+    long a1 = static_cast<long>(uc->uc_mcontext.regs[1]);
+    long a2 = static_cast<long>(uc->uc_mcontext.regs[2]);
+    long a3 = static_cast<long>(uc->uc_mcontext.regs[3]);
+    long a4 = static_cast<long>(uc->uc_mcontext.regs[4]);
+    long a5 = static_cast<long>(uc->uc_mcontext.regs[5]);
+    uintptr_t pc = stripPacPtr(static_cast<uintptr_t>(uc->uc_mcontext.pc));
+    uintptr_t lr = stripPacPtr(static_cast<uintptr_t>(uc->uc_mcontext.regs[30]));
+    uintptr_t fp = stripPacPtr(static_cast<uintptr_t>(uc->uc_mcontext.regs[29]));
+    uintptr_t sp = static_cast<uintptr_t>(uc->uc_mcontext.sp);
 #elif defined(__arm__)
     long nr = static_cast<long>(uc->uc_mcontext.arm_r7);
-    long ret = handleTrappedSyscall(
-            nr,
-            static_cast<long>(uc->uc_mcontext.arm_r0),
-            static_cast<long>(uc->uc_mcontext.arm_r1),
-            static_cast<long>(uc->uc_mcontext.arm_r2),
-            static_cast<long>(uc->uc_mcontext.arm_r3),
-            static_cast<long>(uc->uc_mcontext.arm_r4),
-            static_cast<long>(uc->uc_mcontext.arm_r5));
+    long a0 = static_cast<long>(uc->uc_mcontext.arm_r0);
+    long a1 = static_cast<long>(uc->uc_mcontext.arm_r1);
+    long a2 = static_cast<long>(uc->uc_mcontext.arm_r2);
+    long a3 = static_cast<long>(uc->uc_mcontext.arm_r3);
+    long a4 = static_cast<long>(uc->uc_mcontext.arm_r4);
+    long a5 = static_cast<long>(uc->uc_mcontext.arm_r5);
+    uintptr_t pc = static_cast<uintptr_t>(uc->uc_mcontext.arm_pc);
+    uintptr_t lr = static_cast<uintptr_t>(uc->uc_mcontext.arm_lr);
+    uintptr_t fp = static_cast<uintptr_t>(uc->uc_mcontext.arm_fp);
+    uintptr_t sp = static_cast<uintptr_t>(uc->uc_mcontext.arm_sp);
+#else
+    long nr = 0, a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0;
+    uintptr_t pc = 0, lr = 0, fp = 0, sp = 0;
+#endif
+
+    if (t_in_sigsys) {
+        long ret = RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
+#if defined(__aarch64__)
+        uc->uc_mcontext.regs[0] = static_cast<uint64_t>(ret);
+#elif defined(__arm__)
+        uc->uc_mcontext.arm_r0 = static_cast<unsigned long>(ret);
+#endif
+        return;
+    }
+
+    struct SigsysGuard {
+        SigsysGuard() { t_in_sigsys = true; }
+        ~SigsysGuard() { t_in_sigsys = false; }
+    } guard;
+
+    bool fromLibc = isPcInLibc(pc);
+    if (fromLibc && SeccompHook::isInTrustedGate()) {
+        long ret = RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
+#if defined(__aarch64__)
+        uc->uc_mcontext.regs[0] = static_cast<uint64_t>(ret);
+#elif defined(__arm__)
+        uc->uc_mcontext.arm_r0 = static_cast<unsigned long>(ret);
+#endif
+        return;
+    }
+
+    uintptr_t effPc = pc;
+    SfiLayer layer = SfiLayer::kSeccompRawSvc;
+    if (fromLibc) {
+        uintptr_t extPc = resolveExternalFromLibc(lr, fp, sp);
+        if (SfiAudit::isCallerHost(extPc)) {
+            long ret = RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
+#if defined(__aarch64__)
+            uc->uc_mcontext.regs[0] = static_cast<uint64_t>(ret);
+#elif defined(__arm__)
+            uc->uc_mcontext.arm_r0 = static_cast<unsigned long>(ret);
+#endif
+            return;
+        }
+        effPc = extPc != 0 ? extPc : pc;
+        layer = SfiAudit::isCallerSystemOrHost(effPc) ? SfiLayer::kPlt : SfiLayer::kSeccompLibcBypass;
+    }
+
+    CallerContext ctx{effPc, lr, fp, sp};
+    long ret = handleTrappedSyscall(nr, a0, a1, a2, a3, a4, a5, ctx, layer);
+#if defined(__aarch64__)
+    uc->uc_mcontext.regs[0] = static_cast<uint64_t>(ret);
+#elif defined(__arm__)
     uc->uc_mcontext.arm_r0 = static_cast<unsigned long>(ret);
 #endif
 }
 
-std::vector<sock_filter> buildSeccompFilter(const std::vector<ExecRange> &trustedRanges) {
+void appendRangeBpfChecks(
+        std::vector<sock_filter> &prog,
+        const std::vector<ExecRange> &ranges,
+        std::vector<size_t> &allowPatchOffsets,
+        uint32_t kIpLoOff,
+        uint32_t kIpHiOff) {
+    for (const ExecRange &r : ranges) {
+        uint64_t start64 = static_cast<uint64_t>(r.start);
+        uint64_t end64 = static_cast<uint64_t>(r.end);
+        uint32_t startHi = static_cast<uint32_t>(start64 >> 32);
+        uint32_t startLo = static_cast<uint32_t>(start64 & 0xFFFFFFFFU);
+        uint32_t endHi = static_cast<uint32_t>(end64 >> 32);
+        uint32_t endLo = static_cast<uint32_t>(end64 & 0xFFFFFFFFU);
+
+        prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kIpHiOff));
+        prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, startHi, 3, 0));
+        prog.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, startHi, 0, 7));
+        prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kIpLoOff));
+        prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, startLo, 0, 5));
+        prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kIpHiOff));
+        prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, endHi, 0, 0));
+        allowPatchOffsets.push_back(prog.size() - 1);
+        prog.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, endHi, 0, 2));
+        prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kIpLoOff));
+        prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, endLo, 0, 0));
+        allowPatchOffsets.push_back(prog.size() - 1);
+    }
+}
+
+std::vector<sock_filter> buildSeccompFilter(
+        const std::vector<ExecRange> &coreRanges,
+        const std::vector<ExecRange> &libcRanges) {
     std::vector<sock_filter> prog;
 
 #if defined(__aarch64__)
@@ -727,25 +1225,8 @@ std::vector<sock_filter> buildSeccompFilter(const std::vector<ExecRange> &truste
     // Load syscall number.
     prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)));
 
-    static const uint32_t kTrappedSyscalls[] = {
-        __NR_openat,
-#ifdef __NR_openat2
-        __NR_openat2,
-#endif
-        __NR_faccessat,
-#ifdef __NR_faccessat2
-        __NR_faccessat2,
-#endif
-#ifdef __NR_newfstatat
-        __NR_newfstatat,
-#endif
-#ifdef __NR_fstatat64
-        __NR_fstatat64,
-#endif
-#ifdef __NR_statx
-        __NR_statx,
-#endif
-        __NR_readlinkat,
+    // Tier A: Allow libc.so directly, trap untrusted/raw callers.
+    static const uint32_t kUntrustedOnlySyscalls[] = {
         __NR_mkdirat,
         __NR_unlinkat,
         __NR_renameat,
@@ -770,58 +1251,107 @@ std::vector<sock_filter> buildSeccompFilter(const std::vector<ExecRange> &truste
 #ifdef __NR_getresuid32
         __NR_getresuid32,
 #endif
+        __NR_madvise,
+    };
+    static const uint32_t kAuditExtraSyscalls[] = {
+        __NR_getdents64,
+        __NR_write,
+        __NR_pread64,
+#ifdef __NR_getppid
+        __NR_getppid,
+#endif
+#ifdef __NR_getxattr
+        __NR_getxattr,
+#endif
+#ifdef __NR_lgetxattr
+        __NR_lgetxattr,
+#endif
+#ifdef __NR_fgetxattr
+        __NR_fgetxattr,
+#endif
+#ifdef __NR_statfs
+        __NR_statfs,
+#endif
+#ifdef __NR_statfs64
+        __NR_statfs64,
+#endif
+    };
+
+    // Tier B (Single-Gate): Only libblackbox.so/linker64 allowed; libc.so calls are also trapped.
+    static const uint32_t kSingleGateSyscalls[] = {
+        __NR_openat,
+#ifdef __NR_openat2
+        __NR_openat2,
+#endif
+        __NR_faccessat,
+#ifdef __NR_faccessat2
+        __NR_faccessat2,
+#endif
+#ifdef __NR_newfstatat
+        __NR_newfstatat,
+#endif
+#ifdef __NR_fstatat64
+        __NR_fstatat64,
+#endif
+#ifdef __NR_statx
+        __NR_statx,
+#endif
+        __NR_readlinkat,
         __NR_mincore,
+        __NR_msync,
+        __NR_mlock,
         __NR_process_vm_readv,
+        __NR_prctl,
         __NR_rt_sigaction,
     };
 
-    std::vector<size_t> inspectPcPatchOffsets;
-    for (uint32_t nr : kTrappedSyscalls) {
+    std::vector<size_t> checkLibcPatchOffsets;
+    for (uint32_t nr : kUntrustedOnlySyscalls) {
         prog.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 0));
-        inspectPcPatchOffsets.push_back(prog.size() - 1);
+        checkLibcPatchOffsets.push_back(prog.size() - 1);
     }
-    // Not in trapped list -> ALLOW.
-    prog.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    if (SfiAudit::isEnabled()) {
+        for (uint32_t nr : kAuditExtraSyscalls) {
+            prog.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 0));
+            checkLibcPatchOffsets.push_back(prog.size() - 1);
+        }
+    }
 
-    size_t inspectPcStart = prog.size();
-    for (size_t idx : inspectPcPatchOffsets) {
-        prog[idx].jt = static_cast<__u8>(inspectPcStart - (idx + 1));
+    std::vector<size_t> checkCorePatchOffsets;
+    for (uint32_t nr : kSingleGateSyscalls) {
+        prog.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 0));
+        checkCorePatchOffsets.push_back(prog.size() - 1);
     }
+
+    // Not in either trapped list -> ALLOW.
+    prog.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
 
     constexpr uint32_t kIpLoOff = static_cast<uint32_t>(offsetof(struct seccomp_data, instruction_pointer));
     constexpr uint32_t kIpHiOff = kIpLoOff + 4;
 
-    for (const ExecRange &r : trustedRanges) {
-        uint64_t start64 = static_cast<uint64_t>(r.start);
-        uint64_t end64 = static_cast<uint64_t>(r.end);
-        uint32_t startHi = static_cast<uint32_t>(start64 >> 32);
-        uint32_t startLo = static_cast<uint32_t>(start64 & 0xFFFFFFFFU);
-        uint32_t endHi = static_cast<uint32_t>(end64 >> 32);
-        uint32_t endLo = static_cast<uint32_t>(end64 & 0xFFFFFFFFU);
-
-        // 0: ld ip_hi
-        prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kIpHiOff));
-        // 1: jgt startHi -> upperCheck (+3), else fallthrough
-        prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, startHi, 3, 0));
-        // 2: jeq startHi -> loCheck (+0), else -> nextRange (+7)
-        prog.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, startHi, 0, 7));
-        // 3: ld ip_lo
-        prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kIpLoOff));
-        // 4: jge startLo -> upperCheck (+0), else -> nextRange (+5)
-        prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, startLo, 0, 5));
-        // 5: ld ip_hi
-        prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kIpHiOff));
-        // 6: jge endHi -> eqCheck (+0), else -> ALLOW
-        prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, endHi, 0, 0));
-        allowPatchOffsets.push_back(prog.size() - 1);
-        // 7: jeq endHi -> loCheck (+0), else -> nextRange (+2)
-        prog.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, endHi, 0, 2));
-        // 8: ld ip_lo
-        prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kIpLoOff));
-        // 9: jge endLo -> nextRange (+0), else -> ALLOW
-        prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, endLo, 0, 0));
-        allowPatchOffsets.push_back(prog.size() - 1);
+    size_t checkLibcStart = prog.size();
+    for (size_t idx : checkLibcPatchOffsets) {
+        size_t diff = checkLibcStart - (idx + 1);
+        if (diff > 255) {
+            ALOGE("SeccompHook: BPF checkLibc jump overflow (%zu)", diff);
+            return {};
+        }
+        prog[idx].jt = static_cast<__u8>(diff);
     }
+
+    appendRangeBpfChecks(prog, libcRanges, allowPatchOffsets, kIpLoOff, kIpHiOff);
+
+    size_t checkCoreStart = prog.size();
+    for (size_t idx : checkCorePatchOffsets) {
+        size_t diff = checkCoreStart - (idx + 1);
+        if (diff > 255) {
+            ALOGE("SeccompHook: BPF checkCore jump overflow (%zu)", diff);
+            return {};
+        }
+        prog[idx].jt = static_cast<__u8>(diff);
+    }
+
+    appendRangeBpfChecks(prog, coreRanges, allowPatchOffsets, kIpLoOff, kIpHiOff);
 
     // Untrusted PC -> TRAP.
     prog.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP));
@@ -829,11 +1359,10 @@ std::vector<sock_filter> buildSeccompFilter(const std::vector<ExecRange> &truste
     size_t allowIdx = prog.size();
     prog.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
 
-    // Patch allow jumps inside range checks (all < 255 instructions).
     for (size_t pIdx : allowPatchOffsets) {
         size_t diff = allowIdx - (pIdx + 1);
         if (diff > 255) {
-            ALOGE("SeccompHook: BPF jump overflow (%zu)", diff);
+            ALOGE("SeccompHook: BPF allow jump overflow (%zu)", diff);
             return {};
         }
         prog[pIdx].jf = static_cast<__u8>(diff);
@@ -843,6 +1372,20 @@ std::vector<sock_filter> buildSeccompFilter(const std::vector<ExecRange> &truste
 }
 
 } // namespace
+
+SeccompHook::ScopedTrustedGate::ScopedTrustedGate() {
+    ++t_trusted_gate_depth;
+}
+
+SeccompHook::ScopedTrustedGate::~ScopedTrustedGate() {
+    if (t_trusted_gate_depth > 0) {
+        --t_trusted_gate_depth;
+    }
+}
+
+bool SeccompHook::isInTrustedGate() {
+    return t_trusted_gate_depth > 0;
+}
 
 void SeccompHook::registerPltHooks() {
     // Chain through libsigchain.so first so ART's FaultManager (JIT null checks) is preserved.
@@ -861,13 +1404,21 @@ bool SeccompHook::init() {
         return false;
     }
 
-    std::vector<ExecRange> trusted = collectTrustedExecRanges();
-    if (trusted.empty()) {
-        ALOGE("SeccompHook: No trusted exec ranges found; skipping seccomp");
+    std::vector<ExecRange> coreRanges;
+    std::vector<ExecRange> libcRanges;
+    collectTrustedExecRanges(coreRanges, libcRanges);
+    if (coreRanges.empty()) {
+        ALOGE("SeccompHook: No core trusted exec ranges found; skipping seccomp");
         return false;
     }
 
-    std::vector<sock_filter> filter = buildSeccompFilter(trusted);
+    size_t libcCount = libcRanges.size() < 8 ? libcRanges.size() : 8;
+    for (size_t i = 0; i < libcCount; ++i) {
+        g_libc_ranges[i] = libcRanges[i];
+    }
+    g_libc_range_count.store(libcCount, std::memory_order_release);
+
+    std::vector<sock_filter> filter = buildSeccompFilter(coreRanges, libcRanges);
     if (filter.empty()) {
         return false;
     }
@@ -876,6 +1427,7 @@ bool SeccompHook::init() {
     prog.filter = filter.data();
 
     auto callSigaction = [](int signum, const struct sigaction *act, struct sigaction *oldact) -> int {
+        ScopedTrustedGate gate;
         return orig_sigaction ? orig_sigaction(signum, act, oldact) : sigaction(signum, act, oldact);
     };
 
@@ -915,7 +1467,27 @@ bool SeccompHook::init() {
     }
 
     g_seccomp_active = true;
-    ALOGD("SeccompHook: Installed seccomp-BPF filter (%zu insns, %zu trusted ranges)",
-          filter.size(), trusted.size());
+    ALOGD("SeccompHook: Installed single-gate seccomp-BPF (%zu insns, %zu core ranges, %zu libc ranges)",
+          filter.size(), coreRanges.size(), libcRanges.size());
     return true;
+}
+
+FaultTripwire::SigactionFn SeccompHook::getOrigSigaction() {
+    return orig_sigaction;
+}
+
+FaultTripwire::Sigaction64Fn SeccompHook::getOrigSigaction64() {
+    return orig_sigaction64;
+}
+
+long SeccompHook::dispatchSyscall(
+        long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+        uintptr_t callerPc, SfiLayer layer) {
+    CallerContext ctx{
+            callerPc,
+            callerPc,
+            reinterpret_cast<uintptr_t>(__builtin_frame_address(0)),
+            reinterpret_cast<uintptr_t>(__builtin_frame_address(0))
+    };
+    return handleTrappedSyscall(nr, a0, a1, a2, a3, a4, a5, ctx, layer);
 }

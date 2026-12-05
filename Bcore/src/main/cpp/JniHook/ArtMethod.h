@@ -28,6 +28,7 @@ static constexpr uint32_t kAccStrict =       0x0800;
 static constexpr uint32_t kAccSynthetic =    0x1000;  
 static constexpr uint32_t kAccAnnotation =   0x2000;  
 static constexpr uint32_t kAccEnum =         0x4000;  
+static constexpr uint32_t kAccConstructor =  0x00010000;
 
 static constexpr uint32_t kAccPublicApi =             0x10000000;  
 static constexpr uint32_t kAccCorePlatformApi =       0x20000000;  

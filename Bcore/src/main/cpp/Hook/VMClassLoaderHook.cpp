@@ -46,6 +46,11 @@ bool isBlackBoxClassName(const char *name) {
             || startsWith(name, "black.java.");
 }
 
+bool isProxyComponentClassName(const char *name) {
+    return startsWith(name, "top/niunaijun/blackbox/proxy/")
+            || startsWith(name, "top.niunaijun.blackbox.proxy.");
+}
+
 bool shouldHideClassForCaller(JNIEnv *env, jstring name) {
     if (name == nullptr) {
         return false;
@@ -58,7 +63,11 @@ bool shouldHideClassForCaller(JNIEnv *env, jstring name) {
     if (hideXposedClass && isXposedClassName(nameC)) {
         hide = true;
     } else if (isBlackBoxClassName(nameC)) {
-        hide = !StackTraceHook::isCallerBlackBox(env);
+        if (isProxyComponentClassName(nameC)) {
+            hide = !StackTraceHook::isCallerBlackBoxOrFrameworkComponent(env);
+        } else {
+            hide = !StackTraceHook::isCallerBlackBox(env);
+        }
     }
     env->ReleaseStringUTFChars(name, nameC);
     return hide;

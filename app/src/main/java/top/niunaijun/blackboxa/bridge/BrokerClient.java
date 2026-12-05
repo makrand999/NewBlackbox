@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 final class BrokerClient implements ServiceConnection {
     private final Context context;
+    private final TestHookClient testHooks;
     private final AtomicInteger sequence = new AtomicInteger();
     private final Map<Integer, CompletableFuture<Bundle>> pending = new ConcurrentHashMap<>();
     private final Messenger replies = new Messenger(new Handler(Looper.getMainLooper(), this::received));
@@ -34,17 +35,20 @@ final class BrokerClient implements ServiceConnection {
 
     BrokerClient(Context context) {
         this.context = context;
+        testHooks = new TestHookClient(context);
     }
 
     void bind() {
         Intent intent = new Intent(context, BridgeBrokerService.class);
         try {
             bound = context.bindService(intent, this, Context.BIND_AUTO_CREATE);
+            testHooks.bind();
         } catch (SecurityException ignored) {}
     }
 
     void unbind() {
         disconnect();
+        testHooks.unbind();
         if (bound) {
             context.unbindService(this);
             bound = false;
@@ -87,6 +91,9 @@ final class BrokerClient implements ServiceConnection {
 
     Bundle call(String method, JSONObject params, ParcelFileDescriptor file,
                 ArrayList<ParcelFileDescriptor> splitFiles, long timeout) throws Exception {
+        if ("device.execute".equals(method) && BridgePolicy.isTestHookCommand(params.optString("command"))) {
+            return testHooks.request(method, params);
+        }
         Messenger target = endpoint;
         if (target == null) throw new IllegalStateException("BlackBox broker not connected");
         int id = sequence.incrementAndGet();

@@ -69,6 +69,7 @@ public final class TransportService extends Service {
             "list_guest_files", "read_guest_file", "write_guest_file", "delete_guest_file",
             "get_guest_meminfo", "list_guest_proc", "read_guest_proc",
             "create_snapshot", "list_snapshots", "delete_snapshot", "configure_plugins",
+            "list_test_hooks", "set_test_hook", "stop_test_guest", "restart_test_guest",
             "list_hooks", "get_hook_status", "upsert_hook_rule", "delete_hook_rule",
             "install_hook_dex", "delete_hook_dex", "clear_hooks",
             "gms_status", "install_gms_apk", "uninstall_gms",
@@ -830,7 +831,7 @@ public final class TransportService extends Service {
             }
             String failure = response.getString("error");
             if (failure != null) {
-                error(active, id, failure);
+                error(active, id, failure, response.getString("error_details"));
                 return;
             }
             JSONObject value = new JSONObject(response.getString("json"));
@@ -850,7 +851,8 @@ public final class TransportService extends Service {
                     "get_notifications", "get_network_logs", "wait_for", "inspect_guest", "sample_guest_threads",
                     "get_guest_launch_trace", "list_guest_files", "read_guest_file", "get_guest_meminfo",
                     "list_guest_proc", "read_guest_proc", "list_installed_apps",
-                    "list_host_apps", "list_snapshots", "memory_list", "memory_dump", "memory_read").contains(command);
+                    "list_host_apps", "list_snapshots", "memory_list", "memory_dump", "memory_read",
+                    "list_test_hooks").contains(command);
             error(active, id, read ? "deadline_exceeded" : "outcome_unknown");
         } finally {
             for (ParcelFileDescriptor descriptor : splitDescriptors) {
@@ -982,6 +984,10 @@ public final class TransportService extends Service {
     }
 
     private static void error(Connection connection, String id, String reason) {
+        error(connection, id, reason, null);
+    }
+
+    private static void error(Connection connection, String id, String reason, String detailsJson) {
         try {
             int code;
             switch (reason) {
@@ -989,9 +995,9 @@ public final class TransportService extends Service {
                 case "device_not_ready": case "no_active_window": case "headless_display_unavailable": code = -32002; break;
                 case "stale_window": case "stale_revision": code = -32003; break;
                 case "guest_exited": case "guest_hung": code = -32004; break;
-                case "deadline_exceeded": case "outcome_unknown": code = -32006; break;
+                case "deadline_exceeded": case "outcome_unknown": case "launch_window_timeout": code = -32006; break;
                 case "artifact_rejected": code = -32007; break;
-                case "operation_conflict": code = -32008; break;
+                case "operation_conflict": case "test_hook_target_changed": code = -32008; break;
                 case "reset_incomplete": code = -32009; break;
                 case "memory_range_invalid": code = -32010; break;
                 case "memory_region_not_found": code = -32011; break;
@@ -1002,11 +1008,13 @@ public final class TransportService extends Service {
                 case "snapshot_not_found": code = -32016; break;
                 case "step_failed": code = -32017; break;
                 case "headless_launch_failed": case "wrong_display":
+                case "launch_dispatch_failed": case "environment_rejected":
                 case "guest_ui_unavailable": case "guest_no_launcher": code = -32005; break;
                 default: code = -32005;
             }
             JSONObject detail = new JSONObject().put("reason", reason).put("retryable",
                     code == -32002 || code == -32003 || "deadline_exceeded".equals(reason));
+            if (detailsJson != null) detail.put("details", new JSONObject(detailsJson));
             connection.send(new JSONObject().put("jsonrpc", "2.0").put("id", id).put("error",
                     new JSONObject().put("code", code).put("message", reason).put("data", detail)));
         } catch (Exception ignored) {}

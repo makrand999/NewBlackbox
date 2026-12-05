@@ -1,6 +1,8 @@
 #include "IO.h"
+#include "Hook/FaultTripwire.h"
 #include "Log.h"
 #include "Utils/RawSyscall.h"
+#include "Utils/SfiAudit.h"
 
 #include <atomic>
 #include <cctype>
@@ -230,7 +232,7 @@ size_t normalizePathBuf(const char *raw, char *out, size_t cap) {
         if (cap > 0) out[0] = '\0';
         return 0;
     }
-    return normalizePathImpl(raw, strnlen(raw, cap * 2), out, cap, false);
+    return normalizePathImpl(raw, strnlen(raw, cap * 2), out, cap, true);
 }
 
 bool matchesPrefixCStr(const char *path, size_t pathLen, const char *prefix, size_t prefixLen) {
@@ -810,6 +812,56 @@ bool tryWriteSplitHoudiniMapLine(int outFd, const char *line, size_t lineLen) {
     return writeLineWithNewline(outFd, out1, p1) && writeLineWithNewline(outFd, out2, p2);
 }
 
+bool rewriteLinkerPathSafeImpl(const SafeIOState &st, const char *path, char *outBuf, size_t outCap);
+
+bool tryRewriteMapLineToGuest(
+        const char *line,
+        size_t lineLen,
+        const SafeIOState &st,
+        char *out,
+        size_t outCap,
+        size_t &outLen) {
+    const char *slash = static_cast<const char *>(memchr(line, '/', lineLen));
+    if (!slash) {
+        return false;
+    }
+    size_t prefixLen = static_cast<size_t>(slash - line);
+    size_t rawPathLen = lineLen - prefixLen;
+    if (rawPathLen >= PATH_MAX) {
+        return false;
+    }
+    char rawPath[PATH_MAX];
+    memcpy(rawPath, slash, rawPathLen);
+    rawPath[rawPathLen] = '\0';
+
+    static const char kDeletedTag[] = " (deleted)";
+    constexpr size_t kDeletedLen = sizeof(kDeletedTag) - 1;
+    bool hadDeleted = false;
+    if (rawPathLen > kDeletedLen
+            && memcmp(rawPath + rawPathLen - kDeletedLen, kDeletedTag, kDeletedLen) == 0) {
+        rawPath[rawPathLen - kDeletedLen] = '\0';
+        hadDeleted = true;
+    }
+
+    char cleanPath[PATH_MAX];
+    if (!rewriteLinkerPathSafeImpl(st, rawPath, cleanPath, sizeof(cleanPath))) {
+        return false;
+    }
+    size_t cleanLen = strlen(cleanPath);
+    size_t delLen = hadDeleted ? kDeletedLen : 0;
+    if (prefixLen + cleanLen + delLen >= outCap) {
+        return false;
+    }
+    memcpy(out, line, prefixLen);
+    memcpy(out + prefixLen, cleanPath, cleanLen);
+    if (hadDeleted) {
+        memcpy(out + prefixLen + cleanLen, kDeletedTag, kDeletedLen);
+    }
+    outLen = prefixLen + cleanLen + delLen;
+    out[outLen] = '\0';
+    return !lineRevealsHostSafe(out, outLen, st);
+}
+
 bool processFilteredLine(
         int outFd,
         const char *line,
@@ -819,7 +871,17 @@ bool processFilteredLine(
         const SafeIOState &st) {
     if (mode == ProcFilterMode::kSmaps) {
         if (looksLikeMapHeaderCStr(line, lineLen)) {
-            skipSmapsBlock = lineRevealsHostSafe(line, lineLen, st);
+            if (lineRevealsHostSafe(line, lineLen, st)) {
+                char rewritten[8192];
+                size_t rewrittenLen = 0;
+                if (tryRewriteMapLineToGuest(line, lineLen, st, rewritten, sizeof(rewritten), rewrittenLen)) {
+                    skipSmapsBlock = false;
+                    return writeLineWithNewline(outFd, rewritten, rewrittenLen);
+                }
+                skipSmapsBlock = true;
+            } else {
+                skipSmapsBlock = false;
+            }
         }
         if (!skipSmapsBlock) {
             return writeLineWithNewline(outFd, line, lineLen);
@@ -921,6 +983,13 @@ bool processFilteredLine(
             return true;
         }
         return writeLineWithNewline(outFd, line, lineLen);
+    }
+    if (mode == ProcFilterMode::kLineFilter) {
+        char rewritten[8192];
+        size_t rewrittenLen = 0;
+        if (tryRewriteMapLineToGuest(line, lineLen, st, rewritten, sizeof(rewritten), rewrittenLen)) {
+            return writeLineWithNewline(outFd, rewritten, rewrittenLen);
+        }
     }
     if (mode == ProcFilterMode::kMounts && st.guestPkgLen > 0) {
         char buf1[8192];
@@ -1394,6 +1463,10 @@ bool IO::isProcBlockedEntry(const char *path, int dirfd, int &errnoOut) {
         errnoOut = EACCES;
         return true;
     }
+    if (entryLen == 3 && memcmp(entry, "mem", 3) == 0) {
+        errnoOut = EACCES;
+        return true;
+    }
     if (entryLen == 9 && memcmp(entry, "map_files", 9) == 0) {
         errnoOut = EACCES;
         return true;
@@ -1447,6 +1520,34 @@ bool IO::isDirectHostProbe(const char *path) {
         if (matchesPrefixCStr(norm, normLen, sysDir, st.virtualRootLen + 7)) {
             return true;
         }
+        char auditDir[kRuleStrCap + 32];
+        memcpy(auditDir, st.virtualRoot, st.virtualRootLen);
+        memcpy(auditDir + st.virtualRootLen, "/sfi-audit", 11);
+        if (matchesPrefixCStr(norm, normLen, auditDir, st.virtualRootLen + 10)) {
+            return true;
+        }
+        if (normLen == st.virtualRootLen && memcmp(norm, st.virtualRoot, st.virtualRootLen) == 0) {
+            return true;
+        }
+        static const char *const kContainerParents[] = {
+            "/data",
+            "/data/user",
+            "/data/user/0",
+            "/data/user_de",
+            "/data/user_de/0",
+            "/data/app",
+            "/proc",
+            "/cache",
+            "/profiles",
+        };
+        for (const char *suffix : kContainerParents) {
+            size_t sLen = strlen(suffix);
+            if (normLen == st.virtualRootLen + sLen
+                    && memcmp(norm, st.virtualRoot, st.virtualRootLen) == 0
+                    && memcmp(norm + st.virtualRootLen, suffix, sLen) == 0) {
+                return true;
+            }
+        }
         if (matchesPrefixCStr(norm, normLen, st.virtualRoot, st.virtualRootLen)) {
             return false;
         }
@@ -1496,6 +1597,20 @@ bool IO::isDirectHostProbe(const char *path) {
         return true;
     }
     return false;
+}
+
+bool IO::containsHostLeakMarker(const char *path) {
+    if (!path || path[0] == '\0') {
+        return false;
+    }
+    size_t len = strlen(path);
+    if (containsSubstring(path, len, "/blackbox/", 10)
+            || containsSubstring(path, len, "libblackbox.so", 14)) {
+        return true;
+    }
+    ScopedSafeState guard;
+    const SafeIOState &st = guard.get();
+    return st.hostPkgLen > 0 && containsHostPkgBoundaryCStr(path, len, st.hostPkg, st.hostPkgLen);
 }
 
 bool IO::shouldHideLinkerPath(const char *path) {
@@ -1586,15 +1701,26 @@ const char *IO::resolveAtPathSafe(int dirfd, const char *path, char *outBuf, siz
     if (n <= 0 || baseBuf[0] != '/') {
         return path;
     }
-    size_t baseLen = static_cast<size_t>(n);
-    baseBuf[baseLen] = '\0';
+    baseBuf[static_cast<size_t>(n)] = '\0';
+
+    char baseNorm[PATH_MAX];
+    size_t baseLen = normalizePathBuf(baseBuf, baseNorm, sizeof(baseNorm));
+    char revBase[PATH_MAX];
+    const char *effectiveBase = baseNorm;
+    {
+        ScopedSafeState guard;
+        if (reverseMapSafeImpl(guard.get(), baseNorm, baseLen, revBase, sizeof(revBase))) {
+            effectiveBase = revBase;
+            baseLen = strlen(revBase);
+        }
+    }
 
     size_t relLen = strnlen(path, PATH_MAX - 1);
     char combined[PATH_MAX];
     if (baseLen + 1 + relLen >= sizeof(combined)) {
         return path;
     }
-    memcpy(combined, baseBuf, baseLen);
+    memcpy(combined, effectiveBase, baseLen);
     combined[baseLen] = '/';
     memcpy(combined + baseLen + 1, path, relLen);
     combined[baseLen + 1 + relLen] = '\0';
@@ -1753,6 +1879,8 @@ void IO::refreshHiddenRanges() {
 
     HiddenRange ranges[kMaxHiddenRanges];
     size_t count = 0;
+    std::vector<SfiModuleRange> modRanges;
+    modRanges.reserve(256);
 
     const bool isHoudini = (RawSyscall::syscall6(__NR_faccessat, AT_FDCWD,
             reinterpret_cast<long>("/system/lib64/libhoudini.so"), F_OK, 0) == 0)
@@ -1768,7 +1896,79 @@ void IO::refreshHiddenRanges() {
         bool skipLong = false;
 
         auto processLine = [&](const char *line, size_t len) {
+            uintptr_t lineStart = 0;
+            uintptr_t lineEnd = 0;
+            size_t lc1 = 0;
+            size_t lc2 = 0;
+            bool hasRange = parseHexPtr(line, len, lineStart, lc1)
+                    && lc1 < len && line[lc1] == '-'
+                    && parseHexPtr(line + lc1 + 1, len - (lc1 + 1), lineEnd, lc2)
+                    && lineEnd > lineStart;
+
+            const char *sp = static_cast<const char *>(memchr(line, ' ', len));
+            bool isExec = (sp != nullptr && static_cast<size_t>(sp + 4 - line) <= len && sp[3] == 'x');
             const char *slash = static_cast<const char *>(memchr(line, '/', len));
+            if (hasRange && slash) {
+                size_t mPathLen = len - static_cast<size_t>(slash - line);
+                char mPathBuf[PATH_MAX];
+                if (mPathLen < sizeof(mPathBuf)) {
+                    memcpy(mPathBuf, slash, mPathLen);
+                    mPathBuf[mPathLen] = '\0';
+
+                    bool isHostMod = shouldHideLinkerPathSafe(snapshot, mPathBuf)
+                            || containsSubstring(mPathBuf, mPathLen, "libblackbox.so", 14)
+                            || containsHostPkgBoundaryCStr(mPathBuf, mPathLen, snapshot.hostPkg, snapshot.hostPkgLen);
+                    bool isSysMod = (mPathLen >= 8 && memcmp(mPathBuf, "/system/", 8) == 0)
+                            || (mPathLen >= 6 && memcmp(mPathBuf, "/apex/", 6) == 0)
+                            || (mPathLen >= 8 && memcmp(mPathBuf, "/vendor/", 8) == 0)
+                            || (mPathLen >= 9 && memcmp(mPathBuf, "/product/", 9) == 0)
+                            || (mPathLen >= 12 && memcmp(mPathBuf, "/system_ext/", 12) == 0);
+
+                    bool isSharedLib = (mPathLen >= 3 && memcmp(mPathBuf + mPathLen - 3, ".so", 3) == 0);
+                    if (isExec || isHostMod || isSharedLib) {
+                        char shortName[96];
+                        if (mPathLen < sizeof(shortName)) {
+                            memcpy(shortName, mPathBuf, mPathLen + 1);
+                        } else {
+                            memcpy(shortName, "...", 3);
+                            size_t tail = sizeof(shortName) - 4;
+                            memcpy(shortName + 3, mPathBuf + mPathLen - tail, tail);
+                            shortName[sizeof(shortName) - 1] = '\0';
+                        }
+
+                        if (!modRanges.empty()
+                                && modRanges.back().end == lineStart
+                                && strcmp(modRanges.back().name, shortName) == 0) {
+                            modRanges.back().end = lineEnd;
+                            modRanges.back().isHost = modRanges.back().isHost || isHostMod;
+                            modRanges.back().isSystem = modRanges.back().isSystem || isSysMod;
+                        } else if (modRanges.size() < 1024) {
+                            SfiModuleRange mr{};
+                            mr.start = lineStart;
+                            mr.end = lineEnd;
+                            mr.isHost = isHostMod;
+                            mr.isSystem = isSysMod;
+                            memcpy(mr.name, shortName, sizeof(shortName));
+                            modRanges.push_back(mr);
+                        }
+                    }
+                }
+            } else if (hasRange && isExec) {
+                if (!modRanges.empty()
+                        && modRanges.back().end == lineStart
+                        && strcmp(modRanges.back().name, "<anon-exec>") == 0) {
+                    modRanges.back().end = lineEnd;
+                } else if (modRanges.size() < 1024) {
+                    SfiModuleRange mr{};
+                    mr.start = lineStart;
+                    mr.end = lineEnd;
+                    mr.isHost = false;
+                    mr.isSystem = false;
+                    memcpy(mr.name, "<anon-exec>", sizeof("<anon-exec>"));
+                    modRanges.push_back(mr);
+                }
+            }
+
             if (!slash) return;
             size_t pathLen = len - static_cast<size_t>(slash - line);
             char pathBuf[PATH_MAX];
@@ -1791,13 +1991,9 @@ void IO::refreshHiddenRanges() {
             if (count >= kMaxHiddenRanges) return;
             if (!shouldHideLinkerPathSafe(snapshot, pathBuf)) return;
 
-            uintptr_t start = 0;
-            uintptr_t end = 0;
-            size_t c1 = 0;
-            size_t c2 = 0;
-            if (!parseHexPtr(line, len, start, c1) || c1 >= len || line[c1] != '-') return;
-            if (!parseHexPtr(line + c1 + 1, len - (c1 + 1), end, c2)) return;
-            if (end <= start) return;
+            uintptr_t start = lineStart;
+            uintptr_t end = lineEnd;
+            if (!hasRange) return;
 
             if (count > 0 && ranges[count - 1].end == start) {
                 ranges[count - 1].end = end;
@@ -1837,10 +2033,14 @@ void IO::refreshHiddenRanges() {
             memcpy(st.hiddenRanges, ranges, count * sizeof(HiddenRange));
         }
     });
+    SfiAudit::refreshModuleTable(modRanges.data(), modRanges.size());
 }
 
 bool IO::overlapsHiddenRange(uintptr_t addr, size_t len) {
     if (len == 0) return false;
+    if (FaultTripwire::overlapsTripwire(addr, len)) {
+        return true;
+    }
     uintptr_t end = addr + len;
     if (end < addr) end = UINTPTR_MAX;
     ScopedSafeState guard;
@@ -1851,6 +2051,17 @@ bool IO::overlapsHiddenRange(uintptr_t addr, size_t len) {
         }
     }
     return false;
+}
+
+size_t IO::copyHiddenRanges(HiddenRangeCopy *out, size_t maxCount) {
+    if (!out || maxCount == 0) return 0;
+    ScopedSafeState guard;
+    const SafeIOState &st = guard.get();
+    size_t n = st.hiddenRangeCount < maxCount ? st.hiddenRangeCount : maxCount;
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = HiddenRangeCopy{st.hiddenRanges[i].start, st.hiddenRanges[i].end};
+    }
+    return n;
 }
 
 int IO::getHostUid() {

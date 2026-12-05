@@ -153,13 +153,26 @@ size_t patchGotSlot(const struct dl_phdr_info *info, uintptr_t *slot, void *repl
     return 1;
 }
 
+struct SingleSymbolPatch {
+    const char *symbol;
+    void *replacement;
+    void **origOut;
+};
+
+const char *basenameOf(const char *name) {
+    if (!name) return "";
+    const char *slash = strrchr(name, '/');
+    return slash ? (slash + 1) : name;
+}
+
 size_t patchRelocEntry(
         const struct dl_phdr_info *info,
         ElfW(Addr) rOffset,
         ElfW(Xword) rInfo,
         const ElfW(Sym) *symtab,
         const char *strtab,
-        size_t pageSize) {
+        size_t pageSize,
+        const SingleSymbolPatch *singlePatch) {
     auto rType = ELF_R_TYPE_FN(rInfo);
     if (!IS_GOT_RELOC_TYPE(rType)) {
         return 0;
@@ -172,12 +185,27 @@ size_t patchRelocEntry(
     if (!symName || symName[0] == '\0') {
         return 0;
     }
-    auto it = g_symbol_replacements.find(symName);
-    if (it == g_symbol_replacements.end()) {
-        return 0;
+    void *replacement = nullptr;
+    if (singlePatch != nullptr) {
+        if (strcmp(symName, singlePatch->symbol) != 0) {
+            return 0;
+        }
+        replacement = singlePatch->replacement;
+    } else {
+        auto it = g_symbol_replacements.find(symName);
+        if (it == g_symbol_replacements.end()) {
+            return 0;
+        }
+        replacement = it->second;
     }
     auto *slot = reinterpret_cast<uintptr_t *>(info->dlpi_addr + rOffset);
-    return patchGotSlot(info, slot, it->second, pageSize);
+    if (singlePatch != nullptr && singlePatch->origOut != nullptr && *singlePatch->origOut == nullptr) {
+        uintptr_t curVal = __atomic_load_n(slot, __ATOMIC_RELAXED);
+        if (curVal != reinterpret_cast<uintptr_t>(replacement)) {
+            *singlePatch->origOut = reinterpret_cast<void *>(curVal);
+        }
+    }
+    return patchGotSlot(info, slot, replacement, pageSize);
 }
 
 template <typename RelocT>
@@ -187,14 +215,16 @@ size_t scanRelocArray(
         size_t byteSize,
         const ElfW(Sym) *symtab,
         const char *strtab,
-        size_t pageSize) {
+        size_t pageSize,
+        const SingleSymbolPatch *singlePatch) {
     if (!relocs || byteSize == 0 || !symtab || !strtab) {
         return 0;
     }
     size_t patched = 0;
     size_t count = byteSize / sizeof(RelocT);
     for (size_t i = 0; i < count; ++i) {
-        patched += patchRelocEntry(info, relocs[i].r_offset, relocs[i].r_info, symtab, strtab, pageSize);
+        patched += patchRelocEntry(
+                info, relocs[i].r_offset, relocs[i].r_info, symtab, strtab, pageSize, singlePatch);
     }
     return patched;
 }
@@ -226,7 +256,8 @@ size_t scanAndroidPackedRelocs(
         size_t byteSize,
         const ElfW(Sym) *symtab,
         const char *strtab,
-        size_t pageSize) {
+        size_t pageSize,
+        const SingleSymbolPatch *singlePatch) {
     if (!data || byteSize < 4 || !symtab || !strtab) {
         return 0;
     }
@@ -316,7 +347,8 @@ size_t scanAndroidPackedRelocs(
                         static_cast<ElfW(Xword)>(rInfo),
                         symtab,
                         strtab,
-                        pageSize);
+                        pageSize,
+                        singlePatch);
             }
         }
 
@@ -325,13 +357,8 @@ size_t scanAndroidPackedRelocs(
     return patched;
 }
 
-int iterateModuleCallback(struct dl_phdr_info *info, size_t size, void *data) {
-    (void)size;
-    auto *totalPatched = reinterpret_cast<size_t *>(data);
-    if (!info || shouldSkipModule(info->dlpi_name)) {
-        return 0;
-    }
-    if (!findModuleEhdr(info)) {
+size_t scanModuleRelocs(const struct dl_phdr_info *info, const SingleSymbolPatch *singlePatch) {
+    if (!info || !findModuleEhdr(info)) {
         return 0;
     }
 
@@ -425,31 +452,62 @@ int iterateModuleCallback(struct dl_phdr_info *info, size_t size, void *data) {
     if (jmprel && pltrelsz > 0) {
         if (pltrel == DT_RELA) {
             modPatched += scanRelocArray(
-                    info, reinterpret_cast<const ElfW(Rela) *>(jmprel), pltrelsz, symtab, strtab, pageSize);
+                    info, reinterpret_cast<const ElfW(Rela) *>(jmprel), pltrelsz, symtab, strtab, pageSize, singlePatch);
         } else if (pltrel == DT_REL) {
             modPatched += scanRelocArray(
-                    info, reinterpret_cast<const ElfW(Rel) *>(jmprel), pltrelsz, symtab, strtab, pageSize);
+                    info, reinterpret_cast<const ElfW(Rel) *>(jmprel), pltrelsz, symtab, strtab, pageSize, singlePatch);
         }
     }
     if (rela && relasz > 0) {
         modPatched += scanRelocArray(
-                info, reinterpret_cast<const ElfW(Rela) *>(rela), relasz, symtab, strtab, pageSize);
+                info, reinterpret_cast<const ElfW(Rela) *>(rela), relasz, symtab, strtab, pageSize, singlePatch);
     }
     if (rel && relsz > 0) {
         modPatched += scanRelocArray(
-                info, reinterpret_cast<const ElfW(Rel) *>(rel), relsz, symtab, strtab, pageSize);
+                info, reinterpret_cast<const ElfW(Rel) *>(rel), relsz, symtab, strtab, pageSize, singlePatch);
     }
     if (androidRela && androidRelasz > 0) {
         modPatched += scanAndroidPackedRelocs(
-                info, reinterpret_cast<const uint8_t *>(androidRela), androidRelasz, symtab, strtab, pageSize);
+                info, reinterpret_cast<const uint8_t *>(androidRela), androidRelasz, symtab, strtab, pageSize, singlePatch);
     }
     if (androidRel && androidRelsz > 0) {
         modPatched += scanAndroidPackedRelocs(
-                info, reinterpret_cast<const uint8_t *>(androidRel), androidRelsz, symtab, strtab, pageSize);
+                info, reinterpret_cast<const uint8_t *>(androidRel), androidRelsz, symtab, strtab, pageSize, singlePatch);
     }
+    return modPatched;
+}
+
+int iterateModuleCallback(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    auto *totalPatched = reinterpret_cast<size_t *>(data);
+    if (!info || shouldSkipModule(info->dlpi_name)) {
+        return 0;
+    }
+    size_t modPatched = scanModuleRelocs(info, nullptr);
     if (modPatched > 0) {
         ALOGD("PltHook: patched %zu slots in %s", modPatched, info->dlpi_name ? info->dlpi_name : "<null>");
         *totalPatched += modPatched;
+    }
+    return 0;
+}
+
+struct TargetModuleCtx {
+    const char *moduleBasename;
+    SingleSymbolPatch patch;
+    size_t patched;
+};
+
+int iterateSingleModuleCallback(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    auto *ctx = reinterpret_cast<TargetModuleCtx *>(data);
+    if (!info || !ctx || strcmp(basenameOf(info->dlpi_name), ctx->moduleBasename) != 0) {
+        return 0;
+    }
+    size_t modPatched = scanModuleRelocs(info, &ctx->patch);
+    if (modPatched > 0) {
+        ALOGD("PltHook: patched targeted %s in %s (%zu slots)",
+              ctx->patch.symbol, info->dlpi_name ? info->dlpi_name : "<null>", modPatched);
+        ctx->patched += modPatched;
     }
     return 0;
 }
@@ -482,6 +540,32 @@ bool PltHook::registerHook(const char *libName, const char *symbol, void *replac
 void PltHook::setRawDlIteratePhdr(int (*fn)(int (*)(struct dl_phdr_info *, size_t, void *), void *)) {
     std::lock_guard<std::mutex> lock(g_plt_mutex);
     g_raw_dl_iterate_phdr = fn;
+}
+
+void *PltHook::findReplacement(const char *symbol) {
+    if (!symbol) return nullptr;
+    std::lock_guard<std::mutex> lock(g_plt_mutex);
+    auto it = g_symbol_replacements.find(symbol);
+    return it != g_symbol_replacements.end() ? it->second : nullptr;
+}
+
+size_t PltHook::patchModuleSymbol(
+        const char *moduleBasename,
+        const char *symbol,
+        void *replacement,
+        void **origOut) {
+    if (!moduleBasename || !symbol || !replacement) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(g_plt_mutex);
+    int (*iterFn)(int (*)(struct dl_phdr_info *, size_t, void *), void *) =
+            g_raw_dl_iterate_phdr ? g_raw_dl_iterate_phdr : dl_iterate_phdr;
+    if (!iterFn) {
+        return 0;
+    }
+    TargetModuleCtx ctx{moduleBasename, {symbol, replacement, origOut}, 0};
+    iterFn(iterateSingleModuleCallback, &ctx);
+    return ctx.patched;
 }
 
 void PltHook::applyAll() {

@@ -62,6 +62,16 @@ public class ActivityManagerCompat {
 	public static final int START_FLAG_TRACK_ALLOCATION = 1<<2;
 	public static final int START_FLAG_NATIVE_DEBUGGING = 1<<3;
 
+    public static final int START_CANCELED = -96;
+    public static final int START_INTENT_NOT_RESOLVED = -91;
+    public static final int START_SUCCESS = 0;
+    public static final int START_TASK_TO_FRONT = 2;
+    public static final int START_DELIVERED_TO_TOP = 3;
+
+    public static boolean isStartResultSuccessful(int result) {
+        return result >= START_SUCCESS && result <= 99;
+    }
+
 	public static boolean finishActivity(IBinder token, int code, Intent data) {
 		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
 			return BRIActivityManagerN.get(BRActivityManagerNative.get().getDefault()).finishActivity(

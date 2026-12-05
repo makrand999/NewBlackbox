@@ -22,6 +22,17 @@
                 app:title="@string/disable_flag_secure"
                 app:summary="@string/disable_flag_secure_summary" />
 
+        <SwitchPreferenceCompat
+                app:key="sfi_audit_enable"
+                app:title="@string/sfi_audit_enable"
+                app:summary="@string/sfi_audit_enable_summary" />
+
+        <SwitchPreferenceCompat
+                app:key="script_floating_toggle"
+                app:defaultValue="true"
+                app:title="@string/scripts_floating_toggle"
+                app:summary="@string/scripts_floating_toggle_summary" />
+
         <Preference
                 app:key="test_runner"
                 app:title="@string/test_runner" />

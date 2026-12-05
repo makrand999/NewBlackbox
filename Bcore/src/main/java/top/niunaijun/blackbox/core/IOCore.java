@@ -79,6 +79,15 @@ public class IOCore {
         return "/data/app/" + packageName;
     }
 
+    public static File getSfiAuditTraceFile(String packageName) {
+        File dir = new File(BEnvironment.getVirtualRoot(), "sfi-audit");
+        return new File(dir, packageName + ".jsonl");
+    }
+
+    public static File getSfiAuditMarkerFile() {
+        return new File(BEnvironment.getVirtualRoot(), "sfi-audit.enable");
+    }
+
     static String rewriteAppSubPath(String path, String realAppDir, String displayAppDir, String packageName) {
         if (path == null || path.isEmpty()) {
             return path;
@@ -198,23 +207,51 @@ public class IOCore {
         NativeCore.addBlackIORule(path);
     }
 
-    private static String normalizeSlashes(String path) {
-        if (path == null || !path.contains("//")) {
+    private static String normalizePath(String path) {
+        if (path == null || path.isEmpty() || path.charAt(0) != '/') {
             return path;
         }
-        StringBuilder sb = new StringBuilder(path.length());
-        boolean prevSlash = false;
-        for (int i = 0; i < path.length(); i++) {
-            char c = path.charAt(i);
-            if (c == '/') {
-                if (!prevSlash) {
-                    sb.append('/');
-                    prevSlash = true;
-                }
-            } else {
-                sb.append(c);
-                prevSlash = false;
+        if (!path.contains("//") && !path.contains("/.")) {
+            return path;
+        }
+        boolean isProc = path.startsWith("/proc/");
+        java.util.ArrayList<String> parts = new java.util.ArrayList<>();
+        int len = path.length();
+        int i = 0;
+        while (i < len) {
+            while (i < len && path.charAt(i) == '/') {
+                i++;
             }
+            int start = i;
+            while (i < len && path.charAt(i) != '/') {
+                i++;
+            }
+            if (i > start) {
+                String seg = path.substring(start, i);
+                if (".".equals(seg)) {
+                    continue;
+                }
+                if ("..".equals(seg)) {
+                    if (!parts.isEmpty()) {
+                        String prev = parts.get(parts.size() - 1);
+                        boolean symlinkProc = isProc && ("root".equals(prev) || "cwd".equals(prev) || "exe".equals(prev));
+                        if (!symlinkProc && !"..".equals(prev)) {
+                            parts.remove(parts.size() - 1);
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                parts.add(seg);
+            }
+        }
+        if (parts.isEmpty()) {
+            return "/";
+        }
+        StringBuilder sb = new StringBuilder(path.length());
+        for (int idx = 0; idx < parts.size(); idx++) {
+            sb.append('/').append(parts.get(idx));
         }
         return sb.toString();
     }
@@ -222,10 +259,10 @@ public class IOCore {
     public String redirectPath(String path) {
         if (TextUtils.isEmpty(path))
             return path;
-        if (path.contains("/blackbox/")) {
-            return path;
+        String normalized = normalizePath(path);
+        if (normalized.contains("/blackbox/")) {
+            return normalized;
         }
-        String normalized = normalizeSlashes(path);
         if (mRedirectEnabled && normalized.startsWith("/proc/")) {
             String procRedirect = NativeCore.redirectProcPath(normalized);
             if (!TextUtils.isEmpty(procRedirect)) {
@@ -387,6 +424,17 @@ public class IOCore {
                 BEnvironment.getVirtualRoot().getAbsolutePath(),
                 externalRoot != null ? externalRoot.getAbsolutePath() : null,
                 BlackBoxCore.get().isHideRoot());
+        boolean sfiAudit = BlackBoxCore.get().isSfiAuditEnabled() || getSfiAuditMarkerFile().exists();
+        if (sfiAudit) {
+            File traceFile = getSfiAuditTraceFile(packageName);
+            File parent = traceFile.getParentFile();
+            if (parent != null && !parent.exists()) {
+                FileUtils.mkdirs(parent.getAbsolutePath());
+            }
+            NativeCore.enableSfiAudit(true, traceFile.getAbsolutePath());
+        } else {
+            NativeCore.enableSfiAudit(false, null);
+        }
         NativeCore.enableIO();
         mRedirectEnabled = true;
     }

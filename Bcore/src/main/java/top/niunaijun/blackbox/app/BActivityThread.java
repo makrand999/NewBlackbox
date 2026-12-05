@@ -57,7 +57,10 @@ import black.android.app.LoadedApk;
 import black.android.content.BRBroadcastReceiver;
 import black.android.content.BRContentProviderClient;
 import black.android.graphics.BRCompatibility;
+import black.android.renderscript.BRRenderScriptCacheDir;
 import black.android.security.net.config.BRNetworkSecurityConfigProvider;
+import black.android.view.BRHardwareRenderer;
+import black.android.view.BRThreadedRenderer;
 import black.com.android.internal.content.BRReferrerIntent;
 import black.dalvik.system.BRVMRuntime;
 import top.niunaijun.blackbox.BlackBoxCore;
@@ -429,6 +432,7 @@ public class BActivityThread extends IBActivityThread.Stub {
         NativeCore.init(Build.VERSION.SDK_INT);
         NativeCore.updateBinderUidConfig(BlackBoxCore.getHostUid(), getBUid(), false);
         IOCore.get().enableRedirect(packageName, applicationInfo);
+        applyProcessStealthCaches(packageName, applicationInfo);
         GuestLaunchTrace.record("virtual_io_ready", null);
 
         Context packageContext = createPackageContext(applicationInfo);
@@ -487,6 +491,7 @@ public class BActivityThread extends IBActivityThread.Stub {
         try {
             top.niunaijun.blackbox.bridge.GuestBridgePlugins.installForGuestProcess();
             top.niunaijun.blackbox.bridge.hooks.DynamicHookRuntime.installForGuestProcess(packageContext);
+            top.niunaijun.blackbox.bridge.scripts.GuestScriptRuntime.installForGuestProcess(packageContext);
             onBeforeCreateApplication(packageName, processName, packageContext);
             
             
@@ -534,6 +539,7 @@ public class BActivityThread extends IBActivityThread.Stub {
             BRActivityThread.get(BlackBoxCore.mainThread())._set_mInitialApplication(mInitialApplication);
             ContextCompat.fix((Context) BRActivityThread.get(BlackBoxCore.mainThread()).getSystemContext());
             ContextCompat.fix(mInitialApplication);
+            top.niunaijun.blackbox.bridge.scripts.GuestScriptRuntime.attachApplication(mInitialApplication);
             installProviders(mInitialApplication, bindData.processName, bindData.providers);
 
             GuestLaunchTrace.record("providers_installed", null);
@@ -1055,6 +1061,72 @@ public class BActivityThread extends IBActivityThread.Stub {
                 }
             } catch (Throwable ignored) {
             }
+            if (IOCore.shouldSpoofInternalDataDir()) {
+                for (String fieldName : new String[]{
+                        "mFilesDir", "mCacheDir", "mCodeCacheDir",
+                        "mNoBackupFilesDir", "mDatabasesDir", "mPreferencesDir", "mSharedPrefsPaths"
+                }) {
+                    try {
+                        Reflector.with(packageContext).field(fieldName).set(null);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+    }
+
+    private static void applyProcessStealthCaches(String packageName, ApplicationInfo applicationInfo) {
+        if (!IOCore.shouldSpoofInternalDataDir() || TextUtils.isEmpty(packageName)) {
+            return;
+        }
+        IOCore.spoofApplicationInfo(applicationInfo);
+        String displayDataDir = IOCore.getDisplayDataDir(packageName);
+        String displayDeDataDir = IOCore.getDisplayDeDataDir(packageName);
+
+        File cacheDir = new File(displayDataDir, "cache");
+        File codeCacheDir = new File(displayDeDataDir, "code_cache");
+        try {
+            //noinspection ResultOfMethodCallIgnored
+            cacheDir.mkdirs();
+            //noinspection ResultOfMethodCallIgnored
+            codeCacheDir.mkdirs();
+        } catch (Throwable ignored) {
+        }
+
+        try {
+            System.setProperty("java.io.tmpdir", cacheDir.getAbsolutePath());
+        } catch (Throwable ignored) {
+        }
+
+        try {
+            Object runtime = BRVMRuntime.get().getRuntime();
+            if (runtime != null) {
+                if (BRVMRuntime.get(runtime)._check_setProcessPackageName(packageName) != null) {
+                    BRVMRuntime.get(runtime).setProcessPackageName(packageName);
+                }
+                if (BRVMRuntime.get(runtime)._check_setProcessDataDirectory(displayDataDir) != null) {
+                    BRVMRuntime.get(runtime).setProcessDataDirectory(displayDataDir);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        try {
+            if (BuildCompat.isQ()) {
+                if (BRHardwareRenderer.getRealClass() != null) {
+                    BRHardwareRenderer.get().setupDiskCache(codeCacheDir);
+                }
+            } else if (BRThreadedRenderer.getRealClass() != null) {
+                BRThreadedRenderer.get().setupDiskCache(codeCacheDir);
+            }
+        } catch (Throwable ignored) {
+        }
+
+        try {
+            if (BRRenderScriptCacheDir.getRealClass() != null) {
+                BRRenderScriptCacheDir.get().setupDiskCache(codeCacheDir);
+            }
+        } catch (Throwable ignored) {
         }
     }
 

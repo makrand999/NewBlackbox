@@ -106,6 +106,40 @@ export async function serveMcp(req, res, body, requestBridge) {
   }, ({ operation_id, wait_ms }) =>
     requestBridge(`/v1/operations/${operation_id}?wait_ms=${wait_ms}`, 'GET', undefined, {}, false, wait_ms + 5_000));
 
+  tool('list_test_hooks', 'List saved test fixtures for the APK in this lease, and which are loaded in its live processes.', {
+    lease_id: id,
+  }, ({ lease_id }) => execSync(lease_id, 'list_test_hooks'));
+
+  tool('set_test_hook', 'Pause or resume mock location or offline mode for the selected test APK. Changes apply when the guest starts fresh. Supply the scope from list_test_hooks.', {
+    lease_id: id,
+    scope: id,
+    hook: z.enum(['mock_location', 'offline']),
+    enabled: z.boolean(),
+    location: z.object({
+      latitude: z.number().min(-90).max(90),
+      longitude: z.number().min(-180).max(180),
+    }).optional(),
+    idempotency_key: id.optional(),
+  }, ({ lease_id, idempotency_key, ...args }) => execSync(
+    lease_id, 'set_test_hook', args, 30_000, 30_000, idempotency_key ?? randomUUID(),
+  ));
+
+  tool('restart_test_guest', 'Stop and relaunch the APK in this lease to apply staged test fixtures. Supply the scope from list_test_hooks.', {
+    lease_id: id,
+    scope: id,
+    idempotency_key: id.optional(),
+  }, ({ lease_id, scope, idempotency_key }) => execSync(
+    lease_id, 'restart_test_guest', { scope }, 30_000, 30_000, idempotency_key ?? randomUUID(),
+  ));
+
+  tool('stop_test_guest', 'Stop the selected test APK and leave it closed. Supply the scope from list_test_hooks.', {
+    lease_id: id,
+    scope: id,
+    idempotency_key: id.optional(),
+  }, ({ lease_id, scope, idempotency_key }) => execSync(
+    lease_id, 'stop_test_guest', { scope }, 30_000, 30_000, idempotency_key ?? randomUUID(),
+  ));
+
   tool('get_screenshot', 'Read a screenshot artifact returned by a successful screenshot command.', {
     artifact_id: id,
   }, ({ artifact_id }) => requestBridge(`/v1/artifacts/${artifact_id}`, 'GET', undefined, {}, true));
@@ -279,6 +313,212 @@ export async function serveMcp(req, res, body, requestBridge) {
     step_timeout_ms: z.number().int().min(100).max(120_000).default(30_000),
   }, ({ lease_id, ...body }) =>
     requestBridge(`/v1/leases/${lease_id}/replay`, 'POST', body, {}, false, 120_000));
+
+  tool('inspect_guest_ui', 'Inspect live Android View hierarchy of the running guest (resource IDs, classes, text, colors, sizes, listeners, WebViews).', {
+    lease_id: id,
+    include_invisible: z.boolean().default(false),
+    text_contains: z.string().max(256).optional(),
+    id_contains: z.string().max(256).optional(),
+    class_contains: z.string().max(256).optional(),
+    max_nodes: z.number().int().min(1).max(800).default(250),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'inspect_guest_ui', args, 15_000, 15_000));
+
+  tool('inspect_guest_classes', 'Search classes in the guest APK ClassLoader or reflect methods, fields, and static values of a specific class.', {
+    lease_id: id,
+    class_name: z.string().max(256).optional(),
+    query: z.string().max(256).optional(),
+    limit: z.number().int().min(1).max(300).default(100),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'inspect_guest_classes', args, 15_000, 15_000));
+
+  tool('inspect_guest_libs', 'List loaded native .so libraries in the guest process or query symbols of a library.', {
+    lease_id: id,
+    filter: z.string().max(160).optional(),
+    library: z.string().max(160).optional(),
+    symbol_filter: z.string().max(160).optional(),
+    limit: z.number().int().min(1).max(300).default(100),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'inspect_guest_libs', args, 15_000, 15_000));
+
+  tool('inspect_guest_prefs', 'List SharedPreferences files of the guest APK and optionally read all key/value entries of one file.', {
+    lease_id: id,
+    prefs_name: z.string().max(160).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'inspect_guest_prefs', args, 15_000, 15_000));
+
+  tool('list_scripts', 'List installed runtime customization scripts and live status.', {
+    lease_id: id,
+    package_name: z.string().max(160).optional(),
+    user_id: z.number().int().min(0).max(19999).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'list_scripts', args, 15_000, 15_000));
+
+  tool('get_script', 'Fetch full definition and live process status for a runtime script.', {
+    lease_id: id,
+    id: id,
+  }, ({ lease_id, id: scriptId }) => execSync(lease_id, 'get_script', { id: scriptId }, 15_000, 15_000));
+
+  tool('upsert_script', 'Create or update a runtime UI/behavior customization script and live-reload running guest processes.', {
+    lease_id: id,
+    id: id,
+    name: z.string().min(1).max(100).optional(),
+    description: z.string().max(500).optional(),
+    author: z.string().max(64).optional(),
+    version: z.string().max(32).optional(),
+    package_name: z.string().max(160).default('*'),
+    enabled: z.boolean().default(true),
+    tags: z.array(z.string().max(32)).max(12).optional(),
+    settings_schema: z.array(z.record(z.string(), z.unknown())).max(32).optional(),
+    settings: z.record(z.string(), z.unknown()).optional(),
+    ui_rules: z.array(z.record(z.string(), z.unknown())).max(64).optional(),
+    behavior_rules: z.array(z.record(z.string(), z.unknown())).max(64).optional(),
+    script_js: z.string().max(65536).optional(),
+    dex_entry_class: z.string().max(256).optional(),
+    dex_base64: z.string().max(262144).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'upsert_script', args, 20_000, 20_000));
+
+  tool('set_script_enabled', 'Enable or disable a runtime script and live-reload running guest processes.', {
+    lease_id: id,
+    id: id,
+    enabled: z.boolean(),
+  }, ({ lease_id, id: scriptId, enabled }) =>
+    execSync(lease_id, 'set_script_enabled', { id: scriptId, enabled }, 15_000, 15_000));
+
+  tool('delete_script', 'Delete a runtime script (or all scripts) and revert live UI overrides.', {
+    lease_id: id,
+    id: id.optional(),
+    all: z.boolean().optional(),
+  }, ({ lease_id, id: scriptId, all }) =>
+    execSync(lease_id, 'delete_script', all ? { all: true } : { id: scriptId }, 15_000, 15_000));
+
+  tool('get_script_status', 'Read hit counts, recent events, native hook stats, and restart_required status for scripts.', {
+    lease_id: id,
+    package_name: z.string().max(160).optional(),
+    user_id: z.number().int().min(0).max(19999).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'get_script_status', args, 15_000, 15_000));
+
+  tool('reload_scripts', 'Force live reload of scripts in running guest processes.', {
+    lease_id: id,
+    package_name: z.string().max(160).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'reload_scripts', args, 15_000, 15_000));
+
+  tool('inspect_guest_instances', 'Frida Java.choose equivalent: enumerate live heap instances of a class, read fields, or mutate/invoke methods.', {
+    lease_id: id,
+    class_name: z.string().min(1).max(256),
+    include_subclasses: z.boolean().default(true),
+    max_instances: z.number().int().min(1).max(50).default(20),
+    set_field: z.string().max(128).optional(),
+    set_value: z.unknown().optional(),
+    invoke_method: z.string().max(128).optional(),
+    instance_index: z.number().int().min(-1).max(50).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'inspect_guest_instances', args, 15_000, 15_000));
+
+  tool('invoke_guest_method', 'Invoke a static method or read/write a static field on any guest class.', {
+    lease_id: id,
+    class_name: z.string().min(1).max(256),
+    method_name: z.string().max(128).optional(),
+    args: z.array(z.unknown()).max(16).optional(),
+    field_name: z.string().max(128).optional(),
+    set_value: z.unknown().optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'invoke_guest_method', args, 15_000, 15_000));
+
+  tool('inspect_guest_databases', 'List guest SQLite databases, inspect table schemas, and run read-only SELECT queries.', {
+    lease_id: id,
+    db_name: z.string().max(160).optional(),
+    sql: z.string().max(2048).optional(),
+    limit: z.number().int().min(1).max(200).default(50),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'inspect_guest_databases', args, 15_000, 15_000));
+
+  tool('memory_maps', 'List /proc/self/maps memory regions inside the guest process.', {
+    lease_id: id,
+    filter: z.string().max(160).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'memory_maps', args, 15_000, 15_000));
+
+  tool('memory_scan', 'Scan or refine guest memory for AOB hex patterns (with ?? wildcards), UTF-8 strings, or i32/i64/f32/f64 values.', {
+    lease_id: id,
+    filter: z.string().max(160).optional(),
+    query: z.string().min(1).max(512),
+    mode: z.enum(['aob', 'utf8', 'i32', 'i64', 'f32', 'f64']).default('aob'),
+    previous_addresses: z.array(z.string()).max(250).optional(),
+    limit: z.number().int().min(1).max(250).default(100),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'memory_scan', args, 20_000, 20_000));
+
+  tool('memory_read_bytes', 'Read raw bytes (hex + ASCII) from a readable guest memory address.', {
+    lease_id: id,
+    address: z.string().min(1).max(32),
+    size: z.number().int().min(1).max(4096).default(64),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'memory_read_bytes', args, 15_000, 15_000));
+
+  tool('memory_write_bytes', 'Write hex bytes to guest memory (with optional Dobby CodePatch for executable pages).', {
+    lease_id: id,
+    address: z.string().min(1).max(32),
+    hex: z.string().min(2).max(2048),
+    code_patch: z.boolean().default(false),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'memory_write_bytes', args, 15_000, 15_000));
+
+  tool('memory_pointer_chain', 'Resolve a multi-level pointer chain ([library+off0] -> +off1 -> ...) and read preview bytes/scalars.', {
+    lease_id: id,
+    library: z.string().max(160).optional(),
+    offsets: z.array(z.union([z.number(), z.string()])).min(1).max(16),
+    size: z.number().int().min(0).max(4096).default(8),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'memory_pointer_chain', args, 15_000, 15_000));
+
+  tool('memory_freeze', 'Freeze, unfreeze, or list live Cheat-Engine style continuous value freezes on addresses or pointer chains.', {
+    lease_id: id,
+    action: z.enum(['set', 'remove', 'unfreeze', 'list', 'clear']).default('set'),
+    id: id.optional(),
+    library: z.string().max(160).optional(),
+    address: z.string().max(32).optional(),
+    offsets: z.array(z.union([z.number(), z.string()])).max(16).optional(),
+    value_type: z.enum(['i32', 'i64', 'f32', 'f64', 'hex']).default('i32'),
+    value: z.union([z.number(), z.string(), z.boolean()]).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'memory_freeze', args, 15_000, 15_000));
+
+  tool('native_patch', 'Apply or revert a revertable CodePatch at a library+offset in the guest process.', {
+    lease_id: id,
+    id: id.default('adhoc-patch'),
+    library: z.string().max(160).optional(),
+    offset: z.union([z.number(), z.string()]).optional(),
+    hex: z.string().max(512).optional(),
+    revert: z.boolean().optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'native_patch', args, 15_000, 15_000));
+
+  tool('trace_start', 'Start frida-trace style live call tracing across native symbols, Android services, and SSL.', {
+    lease_id: id,
+    library: z.string().max(160).optional(),
+    symbol_filter: z.string().max(160).optional(),
+    max_hooks: z.number().int().min(1).max(24).default(12),
+    backtrace: z.boolean().default(true),
+    services: z.array(z.string().max(128)).max(16).optional(),
+    ssl_tap: z.boolean().default(false),
+    ssl_unpin: z.boolean().default(false),
+    clear: z.boolean().default(true),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'trace_start', args, 15_000, 15_000));
+
+  tool('trace_read', 'Read collected live trace events (Java/service, native hooks/probes with backtraces, and SSL plaintext).', {
+    lease_id: id,
+    limit: z.number().int().min(1).max(200).default(100),
+    clear: z.boolean().default(false),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'trace_read', args, 15_000, 15_000));
+
+  tool('trace_stop', 'Stop active call tracing and return captured trace events.', {
+    lease_id: id,
+  }, ({ lease_id }) => execSync(lease_id, 'trace_stop', {}, 15_000, 15_000));
+
+  tool('get_native_trace', 'Read native hook/probe register & backtrace events.', {
+    lease_id: id,
+    limit: z.number().int().min(1).max(200).default(50),
+    clear: z.boolean().default(false),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'get_native_trace', args, 15_000, 15_000));
+
+  tool('get_ssl_logs', 'Read captured plaintext SSL_read/SSL_write traffic from native SSL hooks.', {
+    lease_id: id,
+    limit: z.number().int().min(1).max(200).default(50),
+    clear: z.boolean().default(false),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'get_ssl_logs', args, 15_000, 15_000));
+
+  tool('eval_script', 'Agent REPL: execute imperative script_js inside the live guest process to inspect or test hooks.', {
+    lease_id: id,
+    script_js: z.string().min(1).max(65536),
+    settings: z.record(z.string(), z.unknown()).optional(),
+    allow_hooks: z.boolean().default(true),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'eval_script', args, 15_000, 15_000));
 
   res.on('close', () => { void server.close().catch(() => {}); });
   await server.connect(transport);

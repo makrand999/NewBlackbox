@@ -57,19 +57,22 @@ public final class GuestBridgePlugins {
     private static final AtomicBoolean FACTORY_INSTALLED = new AtomicBoolean(false);
 
     private static volatile boolean active;
+    private static volatile boolean testHooksReady;
+    private static volatile JSONObject loadedMockLocation;
     private static volatile String permissionMode;
     private static volatile Set<String> grantPermissions = Collections.emptySet();
     private static volatile Set<String> denyPermissions = Collections.emptySet();
     private static volatile boolean networkCapture;
     private static volatile boolean networkOffline;
     private static volatile List<NetworkRule> networkRules = Collections.emptyList();
+    private static volatile List<NetworkRule> scriptNetworkRules = Collections.emptyList();
     private static volatile String biometricMode;
     private static volatile int biometricErrorCode = 11;
     private static volatile String biometricErrorMessage = "Simulated biometric error";
     private static long networkSequence;
     private static long droppedNetworkLogs;
 
-    static final class NetworkRule {
+    public static final class NetworkRule {
         final String id;
         final String urlContains;
         final String host;
@@ -80,8 +83,8 @@ public final class GuestBridgePlugins {
         final int delayMs;
         final boolean failIo;
 
-        NetworkRule(String id, String urlContains, String host, String method, int statusCode,
-                    Map<String, String> headers, String body, int delayMs, boolean failIo) {
+        public NetworkRule(String id, String urlContains, String host, String method, int statusCode,
+                           Map<String, String> headers, String body, int delayMs, boolean failIo) {
             this.id = id == null ? "" : id;
             this.urlContains = urlContains == null ? "" : urlContains;
             this.host = host == null ? "" : host;
@@ -136,7 +139,28 @@ public final class GuestBridgePlugins {
         return null;
     }
 
+    public static void setScriptNetworkRules(List<NetworkRule> rules) {
+        scriptNetworkRules = rules == null ? Collections.emptyList() : new ArrayList<>(rules);
+        if (!scriptNetworkRules.isEmpty()) {
+            installHttpFactory();
+        }
+    }
+
+    public static void addScriptNetworkRule(NetworkRule rule) {
+        if (rule == null) return;
+        List<NetworkRule> next = new ArrayList<>(scriptNetworkRules);
+        next.add(rule);
+        scriptNetworkRules = next;
+        installHttpFactory();
+    }
+
     public static void installForGuestProcess() {
+        testHooksReady = false;
+        loadConfiguration();
+        testHooksReady = true;
+    }
+
+    private static void loadConfiguration() {
         int userId = BActivityThread.getUserId();
         String pkg = BActivityThread.getAppPackageName();
         if (!BridgePolicy.isTestUser(userId) || pkg == null) {
@@ -191,6 +215,7 @@ public final class GuestBridgePlugins {
         }
 
         active = true;
+        loadedMockLocation = stored.optJSONObject("mock_location");
         if (networkCapture || networkOffline || !networkRules.isEmpty()) {
             installHttpFactory();
         }
@@ -198,6 +223,7 @@ public final class GuestBridgePlugins {
 
     private static void clearActive() {
         active = false;
+        loadedMockLocation = null;
         permissionMode = null;
         grantPermissions = Collections.emptySet();
         denyPermissions = Collections.emptySet();
@@ -205,6 +231,16 @@ public final class GuestBridgePlugins {
         networkOffline = false;
         networkRules = Collections.emptyList();
         biometricMode = null;
+    }
+
+    static JSONObject testHookState() throws org.json.JSONException {
+        JSONObject state = new JSONObject().put("ready", testHooksReady);
+        if (testHooksReady) {
+            JSONObject point = loadedMockLocation;
+            state.put("mock_location", point != null).put("offline", networkOffline)
+                    .put("location", point);
+        }
+        return state;
     }
 
     private static boolean isActiveGuest() {
@@ -506,7 +542,9 @@ public final class GuestBridgePlugins {
         }
 
         private URLConnection openInternal(URL url, Proxy proxy) throws IOException {
-            if (!isActiveGuest() || (!networkCapture && !networkOffline && networkRules.isEmpty())) {
+            boolean pluginNet = isActiveGuest() && (networkCapture || networkOffline || !networkRules.isEmpty());
+            boolean scriptNet = !scriptNetworkRules.isEmpty();
+            if (!pluginNet && !scriptNet) {
                 return invokeDelegate(url, proxy);
             }
             if (https) {
@@ -580,7 +618,10 @@ public final class GuestBridgePlugins {
                 recordNetworkEvent(method, url.toString(), -1, 0, true, "offline", pendingError.getMessage());
                 throw pendingError;
             }
-            NetworkRule matched = matchNetworkRule(networkRules, method, url.toString(), url.getHost());
+            NetworkRule matched = isActiveGuest() ? matchNetworkRule(networkRules, method, url.toString(), url.getHost()) : null;
+            if (matched == null && !scriptNetworkRules.isEmpty()) {
+                matched = matchNetworkRule(scriptNetworkRules, method, url.toString(), url.getHost());
+            }
             if (matched != null) {
                 stubRule = matched;
             }

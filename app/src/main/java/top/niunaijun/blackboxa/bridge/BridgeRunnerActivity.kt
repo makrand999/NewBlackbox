@@ -13,6 +13,7 @@ import top.niunaijun.blackbox.bridge.BridgePolicy
 import top.niunaijun.blackboxa.R
 import top.niunaijun.blackboxa.databinding.ActivityBridgeRunnerBinding
 import top.niunaijun.blackboxa.view.base.BaseActivity
+import top.niunaijun.blackboxa.view.scripts.ScriptManagerActivity
 
 class BridgeRunnerActivity : BaseActivity() {
     private val handler = Handler(Looper.getMainLooper())
@@ -85,6 +86,14 @@ class BridgeRunnerActivity : BaseActivity() {
         }
         binding.configureVps.setOnClickListener {
             startActivity(Intent(this, EnrollmentActivity::class.java))
+        }
+        binding.manageTestHooks.setOnClickListener {
+            if (supportFragmentManager.findFragmentByTag("test-hooks") == null) {
+                TestHookManagerDialog().show(supportFragmentManager, "test-hooks")
+            }
+        }
+        binding.manageScripts.setOnClickListener {
+            ScriptManagerActivity.start(this)
         }
     }
 

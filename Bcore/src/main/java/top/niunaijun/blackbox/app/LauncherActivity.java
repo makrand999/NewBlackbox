@@ -12,6 +12,7 @@ import androidx.annotation.Nullable;
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.R;
 import top.niunaijun.blackbox.utils.Slog;
+import top.niunaijun.blackbox.utils.compat.ActivityManagerCompat;
 import android.util.Log;
 import android.widget.ImageView;
 import android.widget.TextView;
@@ -26,7 +27,7 @@ public class LauncherActivity extends Activity {
     public static final String KEY_USER_ID = "launch_user_id";
     private boolean isRunning = false;
 
-    public static void launch(Intent intent, int userId) {
+    public static boolean launch(Intent intent, int userId) {
         try {
             Intent splash = new Intent();
             splash.setClass(BlackBoxCore.getContext(), LauncherActivity.class);
@@ -41,8 +42,10 @@ public class LauncherActivity extends Activity {
             splash.putExtra(LauncherActivity.KEY_USER_ID, userId);
             BlackBoxCore.getContext().startActivity(splash);
             Slog.d(TAG, "LauncherActivity.launch() called for package: " + intent.getPackage());
+            return true;
         } catch (Exception e) {
             Slog.e(TAG, "Error in LauncherActivity.launch()", e);
+            return false;
         }
     }
 
@@ -186,7 +189,10 @@ public class LauncherActivity extends Activity {
                 Thread.sleep(100);
                 
                 
-                BlackBoxCore.getBActivityManager().startActivity(launchIntent, userId);
+                int result = BlackBoxCore.getBActivityManager().startActivity(launchIntent, userId);
+                if (!ActivityManagerCompat.isStartResultSuccessful(result)) {
+                    throw new IllegalStateException("Activity launch rejected with result " + result);
+                }
                 
                 Slog.d(TAG, "App launch initiated successfully");
             } catch (Exception e) {
