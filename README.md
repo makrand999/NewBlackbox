@@ -1,76 +1,83 @@
-# NewBlackbox - Distributed Android Testing Bridge
+# NewBlackbox — Rootless Android Virtualization, Testing Bridge & Runtime Instrumentation
 
-NewBlackbox is a rootless Android virtualization engine and distributed testing bridge. It enables physical Android devices (Android 10+) to run agent-selected test APKs inside isolated virtual profiles, connected over an outbound transport to a Node.js control plane.
+NewBlackbox is a rootless Android virtualization engine, distributed testing bridge, and agent-first runtime instrumentation platform. It runs Android apps inside isolated virtual profiles (`:pN`) without root, exposes remote control over an outbound WebSocket/HTTP/MCP control plane and an ADB-over-Tailnet shell, and includes Frida-style Java/native scripting, virtual GMS/microG support, and multi-layer native stealth.
 
-## Overview
+## Current Tool Status
 
-This fork repurposes BlackBox into a self-hosted remote Android testing runner:
+| Area | Status | Details |
+| --- | --- | --- |
+| **Virtualization Core (`Bcore`)** | Active (`v4.0.3+`) | Rootless virtual users (`:black` broker + `:pN` guest processes) targeting `arm64-v8a` and `armeabi-v7a` (`minSdk 21`, `compileSdk 35`, `targetSdk 28`). |
+| **Distributed Testing Bridge** | Active (Android 10+) | Outbound WSS (`newblackbox.test.v1`) + HTTPS artifact transport from `TransportService` to `control-plane/server.mjs` (SQLite WAL), with password or Tailscale auto-enrollment, exclusive fenced leases, rolling `auto_renew`, pool auto-selection, and recovery. |
+| **Private-Display Headless Mode** | Active (Android 10+) | Runs new lease sessions off-screen on a private `720 × 1280` (`240 dpi`) virtual display (`BridgeDisplay`), supporting UI inspection, input, screenshots, scripting, memory tools, and tracing while locked/asleep. |
+| **MCP Server & Protocol** | Active | Streamable HTTP MCP server (`control-plane/mcp.mjs`) exposing **100 MCP tools** and **2 schema resources** (`blackbox://schemas/commands`, `blackbox://schemas/script-v1`) across **86 validated bridge commands**, including one-step `start_session`, unified `get_context`/`observe`, synchronous `wait_ms`, automatic `failure_bundle` enrichment, and recording/replay. |
+| **ADB-over-Tailnet Shell** | Active | Built-in `AdbTailnetServer` (ports `5555`, `15555`–`15557`) with `pm`, `am`, `input`, `uiautomator`, `screencap`, `logcat`, `dumpsys`, `ps`/`pidof`, `getprop`, scoped file commands, and the `blackbox` CLI (`status`, `arm`, `disarm`, `release`, `attach`, `launch`, `stop`, `ui`, `inspect`, `trace`, `threads`, `meminfo`, `proc`, `failure`, `notifications`, `netlogs`, `clone`, `snapshot`, `plugin`, `hook`, `script`, `gms`, `cmd`). |
+| **UI, State & Plugins** | Active | Multi-window view/accessibility tree (`WindowInspector` + `AccessibilityNodeProvider` for Compose/WebView/Flutter), delta revisions, `PixelCopy` screenshots, scoped guest file R/W, persistent cross-lease snapshots, and in-process `mock_location`, `permissions`, `network` (capture/offline/HTTP stubs), and `biometric` plugins. |
+| **Agent Scripts & Frida Engine** | Active | `.bbscript.json` (`newblackbox.script.v1`) bundles with live UI rules, 64-slot `ArtJavaHook`, 64-slot `DobbyHook` + 32 `DobbyInstrument` probes, `GuestMiniScriptVm` (Frida-compatible `Java`, `Interceptor`, `Module`, `Memory`), AOB/scalar memory scanner, pointer-chain resolver, 32-slot 25 ms `memory_freeze`, `CodePatch`, `libssl` tap/unpin, `ScriptManagerActivity`, and draggable `"S"` in-guest overlay. |
+| **Hot-Pushable Runtime Hooks** | Active | `blackbox hook` / MCP hook tools push atomic JSON rules (`bound_binder`, `service_method`, `build_field`, `uncaught_exception_guard`) and `InMemoryDexClassLoader` DEX modules without rebuilding the APK. |
+| **Virtual GMS / Embedded Auth** | Active | Dynamic routing between host GMS and in-container microG (`com.google.android.gms`, `com.android.vending`, `com.google.android.gsf`), signature spoofing, cross-process UID resolution, Binder parcel squashing, built-in `EmbeddedGoogleProvider` / `GmsVirtualAuthService` sign-in flow, and `blackbox gms` CLI/MCP management. |
+| **Native Stealth & SFI Audit** | Active | Multi-layer `/proc`, path, linker, stack-trace, PLT (Android 15 + APS2 relocs), and seccomp BPF syscall interception (`IO.cpp`, `FileSystemHook`, `UnixFileSystemHook`, `PltHook`, `LinkerHook`, `SeccompHook`, `StackTraceHook`, `FaultTripwire`) with `SfiAudit` 8-layer telemetry reporting. |
+| **Automated Test Suites** | Passing (CI) | `control-plane` (`node --test`: 9 integration/protocol tests across 4 files) and Android JVM unit tests (`./gradlew testDebugUnitTest`, 14 test classes across `Bcore/` & `app/`) run on every push/PR to `main`. |
 
-*   **Integrated Test Bridge**: Runs a foreground transport service (`app`) paired with an app-private Binder broker in `Bcore` (`:black`) and isolated guest processes (`:pN`).
-*   **Node Control Plane**: Includes a VPS-side control plane (`control-plane/`) for device registry, lease management, artifact grants, and agent HTTP APIs.
-*   **Virtual App Execution**: Installs and launches test APKs in reserved virtual users without root access.
-*   **UI & Input Automation**: Captures guest window semantics and screenshots (`PixelCopy` / view fallback) and dispatches scoped input actions.
-*   **Multi-Architecture**: Supports ARMv7a, ARM64-v8a, and x86.
+## Documentation
 
-For the full architecture and protocol design, see [docs/distributed-android-testing-bridge.md](docs/distributed-android-testing-bridge.md).
+*   [docs/distributed-android-testing-bridge.md](docs/distributed-android-testing-bridge.md) — Architecture, WSS/HTTPS device protocol, HTTP API, MCP ergonomics, headless private display, launch diagnostics, test hooks, and `TEST_MEMORY`.
+*   [docs/agent-scripts-and-frida.md](docs/agent-scripts-and-frida.md) — `.bbscript.json` (`newblackbox.script.v1`) schema, `ArtJavaHook`, `DobbyHook`/`DobbyInstrument`, `GuestMiniScriptVm` Frida APIs, memory scanning/freezing, SSL unpinning/tap, and Script Manager UI.
+*   [docs/runtime-hooks-and-virtual-gms.md](docs/runtime-hooks-and-virtual-gms.md) — `blackbox hook` declarative rules, dynamic `.dex` hook modules (`DynamicHookModule`), and `blackbox gms` virtual microG routing.
+*   [Docs.md](Docs.md) — Core `Bcore` Java API documentation.
 
 ## Requirements
 
-*   **Android Version**: Android 5.0 (API 21) minimum; Android 10 (API 29) or higher required for remote testing.
-*   **RAM**: 2GB minimum recommended.
-*   **Architecture**: ARMv7a, ARM64-v8a, x86.
+*   **Android Version**: Android 5.0 (API 21) minimum (`minSdk`); Android 10 (API 29) or higher required for the Test Bridge and headless private-display runner.
+*   **RAM**: 2 GB minimum recommended.
+*   **Architecture**: `arm64-v8a`, `armeabi-v7a` (plus universal APK).
 
-## Build Instructions
+## Build & Test Instructions
 
 ### Prerequisites
-*   Android Studio (Arctic Fox or newer)
-*   JDK 17 or JDK 21
-*   Android SDK 35
-*   NDK (Version 29.0.13846066)
-*   Node.js 24 (for `control-plane/`)
 
-### Building from Source
+*   Android Studio (or Android SDK command-line tools)
+*   JDK 21
+*   Android SDK 35 (`platforms;android-35`)
+*   NDK `29.0.13846066` (`ndk;29.0.13846066`)
+*   Node.js 24+ (for `control-plane/`)
+
+### Android App & Core (`app/` & `Bcore/`)
 
 ```bash
 # Clone the repository
 git clone https://github.com/makrand999/NewBlackbox.git
 cd NewBlackbox
 
-# Run Android unit tests
+# Run Android JVM unit tests
 ./gradlew testDebugUnitTest
 
 # Build Debug APK
 ./gradlew assembleDebug
 
-# Build Release APK
-./gradlew assembleRelease
+# Build Release APK (and library AARs/JARs)
+./gradlew assembleRelease :Bcore:assembleRelease :black-reflection:assemble :compiler:assemble
 ```
 
-### Control Plane
+### Control Plane & MCP Server (`control-plane/`)
 
 ```bash
 cd control-plane
 npm ci
 npm test
+
+# Start the control plane + MCP endpoint with your private config
+NEWBLACKBOX_BRIDGE_CONFIG=/path/to/private.json npm start
 ```
 
-## Updates
+## Updates & CI Releases
 
-Install BlackBox 4.0.1 or later once to enable updates. BlackBox checks the Nginx
-`/apks/list/` index when opened and downloads newer builds from `/apks/`.
-On first use, allow BlackBox to install apps from this source in Android Settings, then confirm the
-update in Android’s installer. **Settings → Check for BlackBox updates** runs a check on demand.
+Install BlackBox 4.0.1 or later once to enable in-app updates. BlackBox checks the Nginx `/apks/list/` index on launch and downloads newer builds from `/apks/`. On first use, allow BlackBox to install apps from this source in Android Settings, then confirm the update in Android's installer. **Settings → Check for BlackBox updates** runs a check on demand.
 
-To publish an update automatically, push or dispatch a build on `main`. GitHub Actions passes
-`-PciBuildNumber=$GITHUB_RUN_NUMBER` to Gradle so each build gets a strictly increasing
-`versionCode` and `versionName`, and `newblackbox-apk-sync.timer` on the host syncs the universal
-APKs from the latest successful `main` workflow run into `/var/www/apks/`. For manual releases,
-update the base version in `build.gradle` and publish the universal APK signed with the same key.
-Debug and release builds each look for their own build type.
+Pushes to `main` trigger `.github/workflows/build_and_telegram.yml`, which runs `control-plane` tests and `./gradlew testDebugUnitTest`, passes `-PciBuildNumber=$GITHUB_RUN_NUMBER` to Gradle so each build receives a strictly increasing `versionCode` and `versionName`, builds debug/release APKs and library artifacts, and publishes artifacts. For manual releases, update the base version in `build.gradle` and publish the universal APK signed with the same key.
 
 ## Integration
 
-To use BlackBox Core in your own project, add the AAR dependency:
+To embed BlackBox Core in another Android project, add the compiled AAR dependency from `Bcore/build/outputs/aar/`:
 
 ```gradle
 dependencies {
@@ -78,7 +85,7 @@ dependencies {
 }
 ```
 
-Refer to `Docs.md` for core API documentation.
+Refer to [Docs.md](Docs.md) for core API usage.
 
 ## Underlying Open-Source Projects
 
