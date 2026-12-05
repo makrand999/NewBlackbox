@@ -3,7 +3,7 @@ import { createServer as createHttpsServer } from 'node:https';
 import { createHash, createPublicKey, randomBytes, randomUUID, timingSafeEqual, verify } from 'node:crypto';
 import { createReadStream, createWriteStream, readFileSync } from 'node:fs';
 import { realpath, rename, rm, stat } from 'node:fs/promises';
-import { join, resolve, sep } from 'node:path';
+import { isAbsolute, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -40,12 +40,12 @@ function send(res, status, body) {
   res.end(body === undefined ? undefined : JSON.stringify(body));
 }
 
-async function json(req) {
+async function json(req, maxBytes = frameLimit) {
   let size = 0;
   const chunks = [];
   for await (const chunk of req) {
     size += chunk.length;
-    requireValid(size <= frameLimit, 413, 'request_too_large');
+    requireValid(size <= maxBytes, 413, 'request_too_large');
     chunks.push(chunk);
   }
   try {
@@ -313,6 +313,7 @@ export function createControlPlane(config) {
           requireValid(isObject(limits) && Array.isArray(limits.commands));
           device.hello = limits;
           device.lastSeen = Date.now();
+          if (typeof message.params.boot_id === 'string') device.bootId = message.params.boot_id;
           if (typeof message.params.ready === 'boolean') device.ready = message.params.ready;
           if (Array.isArray(message.params.unready_reasons)) device.unreadyReasons = message.params.unready_reasons;
           device.quarantined = message.params.quarantined === true;
@@ -365,6 +366,10 @@ export function createControlPlane(config) {
             if ((reason === 'launch_dispatch_failed' || reason === 'headless_launch_failed') &&
                 Number.isInteger(details?.start_result)) {
               error.remote.start_result = details.start_result;
+            }
+            if (isObject(details)) {
+              const serialized = JSON.stringify(details);
+              if (serialized.length <= 2048) error.remote.details = details;
             }
             pending.reject(error);
           } else {
@@ -460,6 +465,28 @@ export function createControlPlane(config) {
     return null;
   }
 
+  function deviceSummaries() {
+    return [...enrolled.keys()].map(deviceId => {
+      const device = devices.get(deviceId);
+      const active = store.activeLease(deviceId);
+      return {
+        device_id: deviceId,
+        online: Boolean(device?.hello),
+        ready: device?.ready ?? false,
+        busy: Boolean(active),
+        active_lease_id: active?.id ?? null,
+        active_run_id: active?.run_id ?? null,
+        last_seen_ms: device?.lastSeen ?? null,
+        boot_id: device?.bootId ?? null,
+        unready_reasons: device?.unreadyReasons ?? (device?.hello ? [] : ['offline']),
+        quarantined: device?.quarantined ?? false,
+        can_launch_background: device?.canLaunchBackground ?? false,
+        runner_visible: device?.runnerVisible ?? false,
+        capabilities: device?.hello ?? null,
+      };
+    });
+  }
+
   function enqueueOperation(lease, device, body, idem) {
     const serialized = canonicalJson(body);
     const existing = store.get('SELECT * FROM operations WHERE lease_id=? AND idem_key=?', lease.id, idem);
@@ -467,8 +494,16 @@ export function createControlPlane(config) {
     if (existing) {
       requireValid(existing.request === serialized, 409, 'operation_conflict');
     } else {
-      requireValid(device?.confirmedLease === lease.id, 409, 'device_not_ready');
-      requireValid(device.hello.commands.includes(body.command), 422, 'unsupported');
+      requireValid(device?.confirmedLease === lease.id, 409, 'device_not_ready', {
+        device_id: lease.device_id,
+        online: Boolean(device?.hello),
+        unready_reasons: device?.unreadyReasons ?? (device?.hello ? [] : ['offline']),
+      });
+      requireValid(device.hello.commands.includes(body.command), 422, 'unsupported', {
+        command: body.command,
+        device_id: lease.device_id,
+        hint: 'Command is not in the connected device capabilities.commands list',
+      });
       const { count } = store.get("SELECT COUNT(*) AS count FROM operations WHERE lease_id=? AND status IN ('queued','running')", lease.id);
       requireValid(count < maxQueue, 429, 'queue_full');
       operationId = randomUUID();
@@ -496,11 +531,12 @@ export function createControlPlane(config) {
       }
       requireValid(!req.headers.origin || (config.mcp_origins ?? []).includes(req.headers.origin),
         403, 'origin_not_allowed');
-      const body = req.method === 'POST' ? await json(req) : undefined;
+      const body = req.method === 'POST' ? await json(req, 1024 * 1024) : undefined;
       const address = server.address();
       const host = address.family === 'IPv6' ? '[::1]' : '127.0.0.1';
       // Calls use the same authenticated HTTP handlers as ordinary agent requests.
-      const base = config.mcp_bridge_origin ?? `http://${host}:${address.port}`;
+      const scheme = config.tls ? 'https' : 'http';
+      const base = config.mcp_bridge_origin ?? `${scheme}://${host}:${address.port}`;
       return serveMcp(req, res, body, async (path, method = 'GET', payload, headers = {}, image = false, timeoutMs = 25_000) => {
         const binary = Buffer.isBuffer(payload);
         const boundedTimeout = Math.min(135_000, Math.max(5_000, Number(timeoutMs) || 25_000));
@@ -512,7 +548,7 @@ export function createControlPlane(config) {
         });
         if (!result.ok) {
           const error = await result.json().catch(() => ({}));
-          throw new RequestError(result.status, error.error ?? 'bridge_request_failed');
+          throw new RequestError(result.status, error.error ?? 'bridge_request_failed', error.details);
         }
         if (image) {
           const mimeType = result.headers.get('content-type');
@@ -578,6 +614,7 @@ export function createControlPlane(config) {
         challenges.delete(body.challenge_id);
         requireValid(verify('sha256', Buffer.from(challenge.nonce, 'base64url'), key,
           Buffer.from(body.signature, 'base64url')), 401, 'unauthorized');
+        requireValid(tokens.size < 4096, 429, 'rate_limited');
         const accessToken = secret();
         tokens.set(accessToken, { id: body.device_id, expires: Date.now() + 900_000 });
         return send(res, 200, { access_token: accessToken, expires_in_s: 900 });
@@ -596,9 +633,13 @@ export function createControlPlane(config) {
       let descriptor;
       if (body.direction === 'download') {
         const splitIds = Array.isArray(command.args.split_artifact_ids) ? command.args.split_artifact_ids : [];
-        requireValid(command.command === 'install_apk' &&
-          (command.args.artifact_id === body.artifact_id || splitIds.includes(body.artifact_id)), 403, 'forbidden');
-        descriptor = store.get("SELECT * FROM artifacts WHERE id=? AND principal=? AND run_id=? AND kind='apk' AND expires_at>?",
+        const isApkCmd = (command.command === 'install_apk' || command.command === 'install_gms_apk') &&
+          (command.args.artifact_id === body.artifact_id || splitIds.includes(body.artifact_id));
+        const isDexCmd = (command.command === 'upsert_script' || command.command === 'install_hook_dex') &&
+          command.args.dex_artifact_id === body.artifact_id;
+        requireValid(isApkCmd || isDexCmd, 403, 'forbidden');
+        descriptor = store.get(
+          "SELECT * FROM artifacts WHERE id=? AND principal=? AND run_id=? AND kind IN ('apk','dex') AND expires_at>?",
           body.artifact_id, lease.principal, lease.run_id, Date.now());
         requireValid(descriptor, 404, 'artifact_not_found');
       } else if (body.direction === 'upload') {
@@ -633,22 +674,15 @@ export function createControlPlane(config) {
 
     const principal = authenticateAgent(req);
     if (resource === 'devices' && method === 'GET' && !id) {
-      const result = [...enrolled.keys()].map(deviceId => {
-        const device = devices.get(deviceId);
-        return {
-          device_id: deviceId,
-          online: Boolean(device?.hello),
-          ready: device?.ready ?? false,
-          busy: Boolean(store.activeLease(deviceId)),
-          unready_reasons: device?.unreadyReasons ?? (device?.hello ? [] : ['offline']),
-          quarantined: device?.quarantined ?? false,
-          can_launch_background: device?.canLaunchBackground ?? false,
-          runner_visible: device?.runnerVisible ?? false,
-          capabilities: device?.hello ?? null,
-        };
-      });
+      const result = deviceSummaries();
       return send(res, 200, { devices: url.searchParams.get('ready') === 'true' ?
         result.filter(device => device.ready && !device.busy) : result });
+    }
+    if (resource === 'leases' && method === 'GET' && !id) {
+      const rows = store.all(
+        "SELECT id, device_id, run_id, generation, expires_at, status, auto_renew, ttl_s, max_expires_at FROM leases WHERE principal=? AND status IN ('opening','active') AND expires_at>? ORDER BY rowid DESC",
+        principal, Date.now());
+      return send(res, 200, { leases: rows.map(row => ({ ...row, auto_renew: Boolean(row.auto_renew) })) });
     }
     if (resource === 'devices' && method === 'POST' && id && action === 'recover') {
       requireValid(enrolled.has(id), 404, 'device_not_found');
@@ -681,7 +715,13 @@ export function createControlPlane(config) {
         const device = pickCandidate(body.device_id, constraints);
         if (!device) {
           if (Date.now() >= deadline || res.destroyed) {
-            throw new RequestError(409, 'device_busy_or_unavailable');
+            throw new RequestError(409, 'device_busy_or_unavailable', {
+              requested_device_id: body.device_id ?? null,
+              devices: deviceSummaries().map(d => ({
+                device_id: d.device_id, online: d.online, ready: d.ready, busy: d.busy,
+                unready_reasons: d.unready_reasons, quarantined: d.quarantined,
+              })),
+            });
           }
           await new Promise(resolveWait => {
             let doneCalled = false;
@@ -906,7 +946,7 @@ export function createControlPlane(config) {
         }
         let allowed = false;
         for (const dir of allowedDirs) {
-          if (typeof dir !== 'string' || !dir.startsWith('/')) continue;
+          if (typeof dir !== 'string' || !isAbsolute(dir)) continue;
           const realDir = await realpath(dir).catch(() => null);
           if (realDir && (realSource === realDir || realSource.startsWith(realDir.endsWith(sep) ? realDir : realDir + sep))) {
             allowed = true;
@@ -931,14 +971,15 @@ export function createControlPlane(config) {
     }
     if (resource === 'runs' && action === 'artifacts' && !subaction && method === 'POST') {
       const size = Number(req.headers['content-length']);
-      const contentType = 'application/vnd.android.package-archive';
+      const contentType = req.headers['content-type'];
       const sha256 = req.headers['x-content-sha256'];
+      const kind = contentType === 'application/octet-stream' ? 'dex' : 'apk';
       requireValid(isId(id) && isInteger(size, 1, apkLimit) &&
-        isHash(sha256) && req.headers['content-type'] === contentType);
-      const descriptor = { id: randomUUID(), principal, run_id: id, kind: 'apk',
+        isHash(sha256) && ['application/vnd.android.package-archive', 'application/octet-stream'].includes(contentType));
+      const descriptor = { id: randomUUID(), principal, run_id: id, kind,
         size, sha256, content_type: contentType };
       await saveArtifact(req, descriptor);
-      return send(res, 201, { artifact_id: descriptor.id, sha256 });
+      return send(res, 201, { artifact_id: descriptor.id, sha256, kind });
     }
     if (resource === 'artifacts' && method === 'GET') {
       const artifact = store.get('SELECT * FROM artifacts WHERE id=? AND principal=? AND expires_at>?',
@@ -952,7 +993,12 @@ export function createControlPlane(config) {
   const handler = (req, res) => {
     route(req, res).catch(error => {
       if (res.headersSent) return res.destroy();
-      if (error instanceof RequestError) return send(res, error.status, { error: error.message });
+      if (error instanceof RequestError) {
+        return send(res, error.status, {
+          error: error.reason ?? error.message,
+          ...(error.details !== undefined ? { details: error.details } : {}),
+        });
+      }
       console.error('Control plane request failed', error.code ?? error.name);
       send(res, 500, { error: 'internal_error' });
     });
@@ -1018,7 +1064,10 @@ export function createControlPlane(config) {
     notifyLeaseWaiters();
     for (const streams of subscribers.values()) for (const stream of streams) stream.end();
     for (const device of devices.values()) device.ws.terminate();
-    return new Promise(resolve => server.close(() => resolve()));
+    return new Promise(resolve => server.close(() => {
+      try { store.close(); } catch {}
+      resolve();
+    }));
   } };
 }
 

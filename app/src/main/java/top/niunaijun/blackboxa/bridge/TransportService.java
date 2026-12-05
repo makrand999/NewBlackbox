@@ -31,15 +31,20 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import okhttp3.Call;
 import okhttp3.HttpUrl;
@@ -51,6 +56,7 @@ import okhttp3.Response;
 import okhttp3.ResponseBody;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
+import top.niunaijun.blackbox.bridge.BridgePolicy;
 
 public final class TransportService extends Service {
     private static final String SUBPROTOCOL = "newblackbox.test.v1";
@@ -60,25 +66,15 @@ public final class TransportService extends Service {
     private static final int MAX_FRAME = 256 * 1024;
     private static final long MAX_APK = 256L * 1024 * 1024;
     private static final long MAX_IMAGE = 8L * 1024 * 1024;
+    private static final long LOCAL_ADB_IDLE_MS = 120_000L;
     private static final MediaType JSON = MediaType.get("application/json");
-    private static final String[] COMMANDS = {
-            "install_apk", "launch", "stop", "reset_state",
-            "get_ui_tree", "tap", "long_press", "swipe", "type", "set_text", "key", "scroll_to", "wait_for", "run_steps",
-            "screenshot", "get_logs", "get_failure_bundle", "get_notifications", "get_network_logs",
-            "inspect_guest", "sample_guest_threads", "get_guest_launch_trace",
-            "list_guest_files", "read_guest_file", "write_guest_file", "delete_guest_file",
-            "get_guest_meminfo", "list_guest_proc", "read_guest_proc",
-            "create_snapshot", "list_snapshots", "delete_snapshot", "configure_plugins",
-            "list_test_hooks", "set_test_hook", "stop_test_guest", "restart_test_guest",
-            "list_hooks", "get_hook_status", "upsert_hook_rule", "delete_hook_rule",
-            "install_hook_dex", "delete_hook_dex", "clear_hooks",
-            "gms_status", "install_gms_apk", "uninstall_gms",
-            "list_installed_apps", "attach_app", "list_host_apps", "clone_host_app", "send_broadcast",
-            "memory_list", "memory_dump", "memory_read", "memory_write"
-    };
+    private static final Set<String> SUPPORTED_COMMAND_SET = new HashSet<>(Arrays.asList(BridgePolicy.SUPPORTED_COMMANDS));
 
     private final ScheduledExecutorService transport = Executors.newSingleThreadScheduledExecutor();
+    private final ExecutorService control = Executors.newSingleThreadExecutor();
     private final ExecutorService commands = Executors.newSingleThreadExecutor();
+    private final ExecutorService connectExecutor = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean connecting = new AtomicBoolean(false);
     private final OkHttpClient client = new OkHttpClient.Builder().followRedirects(false)
             .followSslRedirects(false).connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(12, TimeUnit.SECONDS).writeTimeout(12, TimeUnit.SECONDS)
@@ -140,9 +136,9 @@ public final class TransportService extends Service {
     private volatile String deviceId = "";
     private volatile Connection connection;
     private volatile String token;
-    private long tokenExpiry;
-    private long nextConnect;
-    private long backoff = 1000;
+    private volatile long tokenExpiry;
+    private volatile long nextConnect;
+    private volatile long backoff = 1000;
     private long lastHeartbeat;
     private boolean lastReady;
     private String lastLease = "";
@@ -154,7 +150,17 @@ public final class TransportService extends Service {
     private volatile String localAdbLeaseId;
     private long localAdbLeaseGen;
     private long localAdbLeaseRenewAt;
+    private volatile long lastAdbCommandAt;
     private long localAdbLeaseCounter;
+
+    private static final class BridgeHttpException extends IOException {
+        final int code;
+
+        BridgeHttpException(int code) {
+            super("Bridge HTTP " + code);
+            this.code = code;
+        }
+    }
 
     private static final class Connection extends WebSocketListener {
         private final TransportService owner;
@@ -192,7 +198,10 @@ public final class TransportService extends Service {
 
         boolean send(JSONObject message) {
             WebSocket ws = socket;
-            return ws != null && ws.queueSize() < MAX_FRAME * 2L && ws.send(message.toString());
+            if (ws == null || ws.queueSize() >= MAX_FRAME * 2L) return false;
+            String payload = message.toString();
+            if (payload.getBytes(StandardCharsets.UTF_8).length > MAX_FRAME) return false;
+            return ws.send(payload);
         }
     }
 
@@ -202,6 +211,7 @@ public final class TransportService extends Service {
                               ArrayList<ParcelFileDescriptor> splitAssets, long timeoutMs) throws Exception {
             synchronized (localAdbLock) {
                 if (!broker.connected()) throw new IOException("BlackBox broker not connected");
+                lastAdbCommandAt = SystemClock.elapsedRealtime();
                 ensureLocalLeaseLocked();
                 JSONObject paramsArgs = new JSONObject(args.toString());
                 JSONObject meta = paramsArgs.has("_meta") ? paramsArgs.optJSONObject("_meta") : null;
@@ -228,7 +238,7 @@ public final class TransportService extends Service {
 
         @Override
         public void releaseLocalLease() {
-            commands.execute(() -> closeLocalLease());
+            control.execute(() -> closeLocalLease());
         }
 
         @Override
@@ -379,7 +389,7 @@ public final class TransportService extends Service {
         }
         String savedEndpoint = preferences.getString("endpoint", "");
         HttpUrl nextOrigin = EnrollmentActivity.validEndpoint(
-                savedEndpoint.isEmpty() ? Tailnet.VPS_ORIGIN : savedEndpoint);
+                savedEndpoint.isEmpty() ? Tailnet.vpsOrigin(this) : savedEndpoint);
         String nextDeviceId = preferences.getString("device_id", "");
         boolean changed = !java.util.Objects.equals(origin, nextOrigin)
                 || !java.util.Objects.equals(deviceId, nextDeviceId);
@@ -438,7 +448,9 @@ public final class TransportService extends Service {
         if (active != null && active.socket != null) active.socket.cancel();
         client.dispatcher().cancelAll();
         transport.shutdownNow();
+        control.shutdownNow();
         commands.shutdownNow();
+        connectExecutor.shutdownNow();
         broker.unbind();
         super.onDestroy();
     }
@@ -461,19 +473,33 @@ public final class TransportService extends Service {
         if (stopped) return;
         try {
             syncTailnetAdb();
-            if (localAdbLeaseId != null && adbServer != null && adbServer.hasActiveClients()
-                    && SystemClock.elapsedRealtime() >= localAdbLeaseRenewAt) {
-                commands.execute(() -> {
-                    synchronized (localAdbLock) {
-                        if (localAdbLeaseId != null) {
-                            try { ensureLocalLeaseLocked(); } catch (Exception ignored) {}
+            long now = SystemClock.elapsedRealtime();
+            if (localAdbLeaseId != null) {
+                if (now - lastAdbCommandAt >= LOCAL_ADB_IDLE_MS) {
+                    control.execute(this::closeLocalLease);
+                } else if (adbServer != null && adbServer.hasActiveClients() && now >= localAdbLeaseRenewAt) {
+                    control.execute(() -> {
+                        synchronized (localAdbLock) {
+                            if (localAdbLeaseId != null) {
+                                try { ensureLocalLeaseLocked(); } catch (Exception ignored) {}
+                            }
                         }
+                    });
+                }
+            }
+            Connection active = connection;
+            if (active == null && now >= nextConnect && connecting.compareAndSet(false, true)) {
+                connectExecutor.execute(() -> {
+                    try {
+                        connect();
+                    } catch (Exception error) {
+                        vpsStatus = "VPS unavailable. Retrying…";
+                        reconnectLater();
+                    } finally {
+                        connecting.set(false);
                     }
                 });
             }
-            long now = SystemClock.elapsedRealtime();
-            Connection active = connection;
-            if (active == null && now >= nextConnect) connect();
             if (active != null && active.epoch > 0) heartbeat(active, false);
             refreshSummaryNotification();
         } catch (Exception error) {
@@ -542,10 +568,10 @@ public final class TransportService extends Service {
         String currentId = deviceId;
         if (currentId == null || currentId.isEmpty()) {
             Tailnet tailnet = Tailnet.current(this);
-            if (tailnet != null && EnrollmentActivity.isTailnetVpsOrigin(targetOrigin)) {
+            if (tailnet != null && EnrollmentActivity.isTailnetVpsOrigin(this, targetOrigin)) {
                 vpsStatus = "Auto-enrolling via Tailscale…";
                 refreshSummaryNotification();
-                currentId = EnrollmentActivity.enrollTailnet(targetOrigin, tailnet);
+                currentId = EnrollmentActivity.enrollTailnet(this, targetOrigin, tailnet);
                 getSharedPreferences(EnrollmentActivity.SETTINGS, MODE_PRIVATE).edit()
                         .putString("endpoint", targetOrigin.toString())
                         .putString("device_id", currentId)
@@ -558,7 +584,26 @@ public final class TransportService extends Service {
             }
         }
         vpsStatus = "Connecting to VPS…";
-        String access = credential();
+        String access;
+        try {
+            access = credential();
+        } catch (BridgeHttpException authError) {
+            if (authError.code == 401) {
+                invalidateCredential();
+                Tailnet tailnet = Tailnet.current(this);
+                if (tailnet != null && EnrollmentActivity.isTailnetVpsOrigin(this, targetOrigin)) {
+                    deviceId = "";
+                    getSharedPreferences(EnrollmentActivity.SETTINGS, MODE_PRIVATE).edit()
+                            .remove("device_id").apply();
+                    nextConnect = 0;
+                    backoff = 1000;
+                    vpsStatus = "Re-enrolling via Tailscale…";
+                    return;
+                }
+                vpsStatus = "Device enrollment rejected (401). Re-enroll in settings.";
+            }
+            throw authError;
+        }
         if (stopped) return;
         Connection next = new Connection(this);
         connection = next;
@@ -601,7 +646,7 @@ public final class TransportService extends Service {
                     .put("accessibility_tree", true)
                     .put("split_apk", true)
                     .put("can_launch_background", canLaunchBackground)
-                    .put("commands", new JSONArray(COMMANDS))
+                    .put("commands", new JSONArray(BridgePolicy.SUPPORTED_COMMANDS))
                     .put("plugins", plugins)
                     .put("host_permissions", grantedHostPermissions());
             JSONObject state = brokerStatus();
@@ -730,7 +775,14 @@ public final class TransportService extends Service {
     private JSONObject lastState = new JSONObject();
 
     private void receive(Connection active, String text) {
-        if (active != connection || text.length() > MAX_FRAME) return;
+        if (active != connection) return;
+        if (text.getBytes(StandardCharsets.UTF_8).length > MAX_FRAME) {
+            try {
+                String id = new JSONObject(text).optString("id", "");
+                if (!id.isEmpty()) error(active, id, "artifact_rejected");
+            } catch (Exception ignored) {}
+            return;
+        }
         try {
             JSONObject request = new JSONObject(text);
             if (!"2.0".equals(request.optString("jsonrpc"))) throw new IOException("Invalid RPC");
@@ -745,8 +797,11 @@ public final class TransportService extends Service {
             String method = request.getString("method");
             JSONObject params = request.getJSONObject("params");
             switch (method) {
-                case "lease.open": case "lease.renew": case "lease.close": case "device.recover": case "device.execute":
-                    if ("device.execute".equals(method) && active.epoch != params.getLong("connection_epoch")) {
+                case "lease.open": case "lease.renew": case "lease.close": case "device.recover":
+                    control.execute(() -> handle(active, id, method, params));
+                    break;
+                case "device.execute":
+                    if (active.epoch != params.getLong("connection_epoch")) {
                         error(active, id, "lease_lost");
                         return;
                     }
@@ -783,7 +838,7 @@ public final class TransportService extends Service {
         }
         String operation = params.optString("operation_id");
         String command = params.optString("command");
-        if (!java.util.Arrays.asList(COMMANDS).contains(command) || operation.isEmpty()) {
+        if (!SUPPORTED_COMMAND_SET.contains(command) || operation.isEmpty()) {
             error(active, id, "unsupported");
             return;
         }
@@ -796,11 +851,11 @@ public final class TransportService extends Service {
         try {
             wake.acquire(Math.max(1, deadline - SystemClock.elapsedRealtime()));
             params.put("deadline", deadline);
-            if ("install_apk".equals(command)) {
+            if ("install_apk".equals(command) || "install_gms_apk".equals(command)) {
                 try {
                     JSONObject args = params.getJSONObject("args");
                     apk = stageApk(args.getString("artifact_id"), params, deadline, true, null);
-                    JSONArray splitIds = args.optJSONArray("split_artifact_ids");
+                    JSONArray splitIds = "install_apk".equals(command) ? args.optJSONArray("split_artifact_ids") : null;
                     if (splitIds != null) {
                         if (splitIds.length() > 16) {
                             error(active, id, "artifact_rejected");
@@ -818,6 +873,17 @@ public final class TransportService extends Service {
                 } catch (Exception e) {
                     error(active, id, "artifact_rejected");
                     return;
+                }
+            } else if ("upsert_script".equals(command) || "install_hook_dex".equals(command)) {
+                JSONObject args = params.optJSONObject("args");
+                String dexArtifactId = args == null ? "" : args.optString("dex_artifact_id", "");
+                if (!dexArtifactId.isEmpty()) {
+                    try {
+                        apk = stageBinaryArtifact(dexArtifactId, params, deadline, ".dex");
+                    } catch (Exception e) {
+                        error(active, id, "artifact_rejected");
+                        return;
+                    }
                 }
             }
             if (active != connection) return;
@@ -844,16 +910,9 @@ public final class TransportService extends Service {
                     return;
                 }
             }
-            success(active, id, new JSONObject().put("operation_id", operation)
-                    .put("status", "succeeded").put("value", value));
+            sendExecuteResult(active, id, operation, value);
         } catch (Exception e) {
-            boolean read = java.util.Arrays.asList("get_ui_tree", "screenshot", "get_logs", "get_failure_bundle",
-                    "get_notifications", "get_network_logs", "wait_for", "inspect_guest", "sample_guest_threads",
-                    "get_guest_launch_trace", "list_guest_files", "read_guest_file", "get_guest_meminfo",
-                    "list_guest_proc", "read_guest_proc", "list_installed_apps",
-                    "list_host_apps", "list_snapshots", "memory_list", "memory_dump", "memory_read",
-                    "list_test_hooks").contains(command);
-            error(active, id, read ? "deadline_exceeded" : "outcome_unknown");
+            error(active, id, BridgePolicy.isReadCommand(command) ? "deadline_exceeded" : "outcome_unknown");
         } finally {
             for (ParcelFileDescriptor descriptor : splitDescriptors) {
                 if (descriptor != null) try { descriptor.close(); } catch (Exception ignored) {}
@@ -870,6 +929,30 @@ public final class TransportService extends Service {
         return new JSONObject().put("operation_id", operation.getString("operation_id"))
                 .put("lease_id", operation.getString("lease_id"))
                 .put("lease_generation", operation.getLong("lease_generation")).put("direction", direction);
+    }
+
+    private File stageBinaryArtifact(String artifactId, JSONObject operation, long deadline, String suffix)
+            throws Exception {
+        JSONObject grant = post("/v1/device-artifact-grants", grantRequest(operation, "download")
+                .put("artifact_id", artifactId), credential());
+        File file = File.createTempFile("blackbox-art-", suffix, getCacheDir());
+        long size = grant.getLong("size");
+        String sha = grant.getString("sha256");
+        Call call = client.newCall(request(grant.getString("path"), grant.getString("grant")).get().build());
+        call.timeout().deadline(remaining(deadline), TimeUnit.MILLISECONDS);
+        try (Response response = call.execute()) {
+            ResponseBody body = response.body();
+            if (!response.isSuccessful() || body == null || size < 1 || size > MAX_APK) throw new IOException("Artifact rejected");
+            try (InputStream input = body.byteStream()) {
+                if (!copy(input, file, size, deadline).equals(sha) || file.length() != size) {
+                    throw new IOException("Artifact digest mismatch");
+                }
+            }
+            return file;
+        } catch (Exception error) {
+            file.delete();
+            throw error;
+        }
     }
 
     private File stageApk(String artifactId, JSONObject operation, long deadline, boolean isBase, JSONObject splitMeta)
@@ -965,7 +1048,7 @@ public final class TransportService extends Service {
     private static JSONObject responseJson(Call call) throws Exception {
         try (Response response = call.execute()) {
             ResponseBody body = response.body();
-            if (!response.isSuccessful() || body == null) throw new IOException("Bridge HTTP " + response.code());
+            if (!response.isSuccessful() || body == null) throw new BridgeHttpException(response.code());
             try (InputStream input = body.byteStream()) {
                 ByteArrayOutputStream output = new ByteArrayOutputStream();
                 byte[] bytes = new byte[8192];
@@ -979,8 +1062,33 @@ public final class TransportService extends Service {
         }
     }
 
-    private static void success(Connection connection, String id, JSONObject result) throws Exception {
-        connection.send(new JSONObject().put("jsonrpc", "2.0").put("id", id).put("result", result));
+    private static void sendExecuteResult(Connection connection, String id, String operation, JSONObject value)
+            throws Exception {
+        JSONObject envelope = new JSONObject().put("operation_id", operation)
+                .put("status", "succeeded").put("value", value);
+        if (success(connection, id, envelope)) return;
+        String[] arrayFields = {"nodes", "classes", "libraries", "symbols", "regions", "matches",
+                "events", "entries", "rows", "instances", "scripts", "apps", "logs"};
+        for (String field : arrayFields) {
+            JSONArray arr = value.optJSONArray(field);
+            if (arr != null && arr.length() > 1) {
+                while (arr.length() > 1) {
+                    JSONArray trimmed = new JSONArray();
+                    int half = Math.max(1, arr.length() / 2);
+                    for (int i = 0; i < half; i++) trimmed.put(arr.get(i));
+                    value.put(field, trimmed);
+                    value.put("truncated", true);
+                    arr = trimmed;
+                    if (success(connection, id, envelope)) return;
+                }
+            }
+        }
+        error(connection, id, "artifact_rejected",
+                new JSONObject().put("message", "Response exceeded WebSocket frame limit").toString());
+    }
+
+    private static boolean success(Connection connection, String id, JSONObject result) throws Exception {
+        return connection.send(new JSONObject().put("jsonrpc", "2.0").put("id", id).put("result", result));
     }
 
     private static void error(Connection connection, String id, String reason) {

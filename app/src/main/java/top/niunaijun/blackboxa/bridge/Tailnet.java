@@ -1,6 +1,7 @@
 package top.niunaijun.blackboxa.bridge;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
@@ -14,6 +15,20 @@ import java.util.Objects;
 final class Tailnet {
     static final String VPS_ADDRESS = "100.91.211.101";
     static final String VPS_ORIGIN = "https://mitasia.in/blackbox/";
+
+    static String vpsAddress(Context context) {
+        if (context == null) return VPS_ADDRESS;
+        SharedPreferences prefs = context.getSharedPreferences(EnrollmentActivity.SETTINGS, Context.MODE_PRIVATE);
+        String custom = prefs.getString("tailnet_vps_address", "").trim();
+        return custom.isEmpty() ? VPS_ADDRESS : custom;
+    }
+
+    static String vpsOrigin(Context context) {
+        if (context == null) return VPS_ORIGIN;
+        SharedPreferences prefs = context.getSharedPreferences(EnrollmentActivity.SETTINGS, Context.MODE_PRIVATE);
+        String custom = prefs.getString("tailnet_vps_origin", "").trim();
+        return custom.isEmpty() ? VPS_ORIGIN : custom;
+    }
 
     final Network network;
     final InetAddress address;

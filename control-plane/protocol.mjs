@@ -19,14 +19,16 @@ export const errorCodes = {
 };
 
 export class RequestError extends Error {
-  constructor(status, reason) {
-    super(reason);
+  constructor(status, reason, details) {
+    super(details ? `${reason}: ${typeof details === 'string' ? details : JSON.stringify(details)}` : reason);
     this.status = status;
+    this.reason = reason;
+    if (details !== undefined) this.details = details;
   }
 }
 
-export function requireValid(condition, status = 400, reason = 'invalid_request') {
-  if (!condition) throw new RequestError(status, reason);
+export function requireValid(condition, status = 400, reason = 'invalid_request', details) {
+  if (!condition) throw new RequestError(status, reason, details);
 }
 
 export const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -441,13 +443,14 @@ const validators = {
     isObject(args.config),
   delete_hook_rule: args => only(args, 'id', 'all') &&
     ((args.all === true && args.id === undefined) || (args.all === undefined && isId(args.id))),
-  install_hook_dex: args => only(args, 'id', 'entry_class', 'package_name', 'enabled', 'config', 'dex_base64') &&
+  install_hook_dex: args => only(args, 'id', 'entry_class', 'package_name', 'enabled', 'config', 'dex_base64', 'dex_artifact_id') &&
     isId(args.id) &&
     boundedStr(args.entry_class, 256) &&
     (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
     (args.enabled === undefined || typeof args.enabled === 'boolean') &&
     (args.config === undefined || isObject(args.config)) &&
-    typeof args.dex_base64 === 'string' && args.dex_base64.length >= 16 && args.dex_base64.length <= 262144,
+    ((typeof args.dex_base64 === 'string' && args.dex_base64.length >= 16 && args.dex_base64.length <= 262144 && args.dex_artifact_id === undefined) ||
+      (isId(args.dex_artifact_id) && args.dex_base64 === undefined)),
   delete_hook_dex: args => only(args, 'id', 'all') &&
     ((args.all === true && args.id === undefined) || (args.all === undefined && isId(args.id))),
   clear_hooks: noArgs,
@@ -457,7 +460,7 @@ const validators = {
   get_script: args => only(args, 'id') && isId(args.id),
   upsert_script: args => only(args, 'id', 'name', 'description', 'author', 'version', 'package_name',
     'enabled', 'tags', 'settings_schema', 'settings', 'ui_rules', 'behavior_rules',
-    'script_js', 'dex_entry_class', 'dex_base64') &&
+    'script_js', 'dex_entry_class', 'dex_base64', 'dex_artifact_id') &&
     isId(args.id) &&
     (args.name === undefined || boundedStr(args.name, 100)) &&
     (args.description === undefined || typeof args.description === 'string') &&
@@ -472,7 +475,8 @@ const validators = {
     (args.behavior_rules === undefined || Array.isArray(args.behavior_rules)) &&
     (args.script_js === undefined || (typeof args.script_js === 'string' && args.script_js.length <= 65536)) &&
     (args.dex_entry_class === undefined || boundedStr(args.dex_entry_class, 256)) &&
-    (args.dex_base64 === undefined || (typeof args.dex_base64 === 'string' && args.dex_base64.length <= 262144)),
+    (args.dex_base64 === undefined || (typeof args.dex_base64 === 'string' && args.dex_base64.length <= 262144)) &&
+    (args.dex_artifact_id === undefined || (isId(args.dex_artifact_id) && args.dex_base64 === undefined)),
   set_script_enabled: args => only(args, 'id', 'enabled') && isId(args.id) && typeof args.enabled === 'boolean',
   update_script_settings: args => only(args, 'id', 'settings') && isId(args.id) && isObject(args.settings),
   delete_script: args => only(args, 'id', 'all') &&
@@ -574,6 +578,9 @@ const validators = {
     (args.allow_hooks === undefined || typeof args.allow_hooks === 'boolean'),
   gms_status: args => only(args, 'user_id') &&
     (args.user_id === undefined || isInteger(args.user_id, 0, 19999)),
+  install_gms_apk: args => only(args, 'artifact_id', 'user_id') &&
+    isId(args.artifact_id) &&
+    (args.user_id === undefined || isInteger(args.user_id, 0, 19999)),
   uninstall_gms: args => only(args, 'user_id', 'package_name') &&
     (args.user_id === undefined || isInteger(args.user_id, 0, 19999)) &&
     (args.package_name === undefined || ['com.google.android.gms', 'com.android.vending', 'com.google.android.gsf'].includes(args.package_name)),
@@ -592,11 +599,17 @@ export const isMutation = command =>
     'memory_maps', 'memory_scan', 'memory_read_bytes', 'memory_pointer_chain',
     'get_native_trace', 'get_ssl_logs', 'trace_read'].includes(command);
 
+export const supportedCommands = Object.freeze(Object.keys(validators));
+
 export function validateCommand(body) {
-  requireValid(isObject(body) && typeof body.command === 'string' &&
-    Object.hasOwn(validators, body.command) && isObject(body.args));
-  requireValid(validators[body.command](body.args));
-  requireValid(body.timeout_ms === undefined || isInteger(body.timeout_ms, 100, 120_000));
+  requireValid(isObject(body), 400, 'invalid_request', 'Request body must be a JSON object');
+  requireValid(typeof body.command === 'string' && Object.hasOwn(validators, body.command),
+    400, 'invalid_request', `Unknown or unsupported command: ${String(body.command)}`);
+  requireValid(isObject(body.args), 400, 'invalid_request', `Command '${body.command}' requires an args object`);
+  requireValid(validators[body.command](body.args), 400, 'invalid_request',
+    `Invalid args for '${body.command}' (keys: ${Object.keys(body.args).join(', ') || 'none'})`);
+  requireValid(body.timeout_ms === undefined || isInteger(body.timeout_ms, 100, 120_000),
+    400, 'invalid_request', 'timeout_ms must be an integer between 100 and 120000');
   return { command: body.command, args: body.args, timeout_ms: body.timeout_ms ?? 30_000 };
 }
 

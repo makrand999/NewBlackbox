@@ -84,7 +84,10 @@ public final class BridgeBrokerService extends Service {
 
     private HandlerThread worker;
     private Handler handler;
+    private HandlerThread controlWorker;
+    private Handler controlHandler;
     private Messenger endpoint;
+    private final Object leaseLock = new Object();
     private final IBridgeTestHooks.Stub localTestHookEndpoint = new IBridgeTestHooks.Stub() {
         @Override
         public Bundle request(String method, String arguments) {
@@ -135,10 +138,10 @@ public final class BridgeBrokerService extends Service {
     private File activeApkDir;
     private File activeApk;
     private BridgeSnapshot.NamedSnapshotStore namedSnapshots;
-    private BridgeDisplay headlessDisplay;
-    private String leaseId;
-    private long leaseGeneration;
-    private long leaseDeadline;
+    private volatile BridgeDisplay headlessDisplay;
+    private volatile String leaseId;
+    private volatile long leaseGeneration;
+    private volatile long leaseDeadline;
     private int userId = -1;
     private String packageName;
     private String apkDigest;
@@ -150,7 +153,7 @@ public final class BridgeBrokerService extends Service {
     private long eventSequence;
     private IBinder observedGuest;
     private boolean expectStop;
-    private boolean quarantined;
+    private volatile boolean quarantined;
     private long lastRecoveryAttempt;
     private volatile boolean shuttingDown;
 
@@ -173,8 +176,11 @@ public final class BridgeBrokerService extends Service {
         namedSnapshots = new BridgeSnapshot.NamedSnapshotStore(directory);
         worker = new HandlerThread("blackbox-test-broker");
         worker.start();
-        handler = new Handler(worker.getLooper(), this::receive);
-        endpoint = new Messenger(handler);
+        handler = new Handler(worker.getLooper());
+        controlWorker = new HandlerThread("blackbox-test-control");
+        controlWorker.start();
+        controlHandler = new Handler(controlWorker.getLooper(), this::receive);
+        endpoint = new Messenger(controlHandler);
         handler.post(this::recover);
         handler.postDelayed(tick, 1000);
     }
@@ -231,6 +237,7 @@ public final class BridgeBrokerService extends Service {
         handler.post(() -> {
             if (leaseId != null) cleanup();
             worker.quitSafely();
+            if (controlWorker != null) controlWorker.quitSafely();
         });
         super.onDestroy();
     }
@@ -241,44 +248,71 @@ public final class BridgeBrokerService extends Service {
             return true;
         }
         Bundle request = message.getData();
+        String method = request.getString("method", "");
+        String rawParams = request.getString("params", "{}");
         ParcelFileDescriptor asset = request.getParcelable("file");
         ArrayList<ParcelFileDescriptor> splitAssets = request.getParcelableArrayList("split_files");
-        Bundle result;
-        try {
-            JSONObject params = new JSONObject(request.getString("params", "{}"));
-            switch (request.getString("method", "")) {
-                case "status": result = status(params); break;
-                case "lease.open": result = open(params); break;
-                case "lease.renew": result = renew(params); break;
-                case "lease.close": result = close(params); break;
-                case "device.recover": result = recoverDevice(); break;
-                case "device.execute":
-                    result = BridgePolicy.isTestHookCommand(params.optString("command"))
-                            ? GuestBridgeUi.error("unsupported") : execute(params, asset, splitAssets);
-                    break;
-                default: result = GuestBridgeUi.error("unsupported");
+        Messenger replyTo = message.replyTo;
+        int requestId = message.arg1;
+        if ("status".equals(method) || "lease.renew".equals(method)) {
+            closeDescriptors(asset, splitAssets);
+            Bundle result;
+            try {
+                JSONObject params = new JSONObject(rawParams);
+                result = "status".equals(method) ? status(params) : renew(params);
+            } catch (Exception error) {
+                result = GuestBridgeUi.error("device_not_ready");
             }
-        } catch (Exception error) {
-            result = GuestBridgeUi.error("device_not_ready");
-        } finally {
-            if (asset != null) try { asset.close(); } catch (Exception ignored) {}
-            if (splitAssets != null) {
-                for (ParcelFileDescriptor splitAsset : splitAssets) {
-                    if (splitAsset != null) try { splitAsset.close(); } catch (Exception ignored) {}
+            sendReply(replyTo, requestId, result);
+            return true;
+        }
+        if (!handler.post(() -> {
+            Bundle result;
+            try {
+                JSONObject params = new JSONObject(rawParams);
+                switch (method) {
+                    case "lease.open": result = open(params); break;
+                    case "lease.close": result = close(params); break;
+                    case "device.recover": result = recoverDevice(); break;
+                    case "device.execute":
+                        result = BridgePolicy.isTestHookCommand(params.optString("command"))
+                                ? GuestBridgeUi.error("unsupported") : execute(params, asset, splitAssets);
+                        break;
+                    default: result = GuestBridgeUi.error("unsupported");
                 }
+            } catch (Exception error) {
+                result = GuestBridgeUi.error("device_not_ready");
+            } finally {
+                closeDescriptors(asset, splitAssets);
+            }
+            sendReply(replyTo, requestId, result);
+        })) {
+            closeDescriptors(asset, splitAssets);
+            sendReply(replyTo, requestId, GuestBridgeUi.error("device_not_ready"));
+        }
+        return true;
+    }
+
+    private static void closeDescriptors(ParcelFileDescriptor asset, ArrayList<ParcelFileDescriptor> splitAssets) {
+        if (asset != null) try { asset.close(); } catch (Exception ignored) {}
+        if (splitAssets != null) {
+            for (ParcelFileDescriptor splitAsset : splitAssets) {
+                if (splitAsset != null) try { splitAsset.close(); } catch (Exception ignored) {}
             }
         }
+    }
+
+    private static void sendReply(Messenger replyTo, int requestId, Bundle result) {
         Message response = Message.obtain(null, BridgePolicy.REQUEST);
-        response.arg1 = message.arg1;
+        response.arg1 = requestId;
         response.setData(result);
         try {
-            message.replyTo.send(response);
+            replyTo.send(response);
         } catch (RemoteException ignored) {
         } finally {
             ParcelFileDescriptor file = result.getParcelable("file");
             if (file != null) try { file.close(); } catch (Exception ignored) {}
         }
-        return true;
     }
 
     private final Runnable tick = new Runnable() {
@@ -323,11 +357,17 @@ public final class BridgeBrokerService extends Service {
     private JSONArray unreadyReasons(boolean localArmed, boolean headless) {
         JSONArray reasons = new JSONArray();
         if (quarantined) reasons.put("quarantined");
+        String currentLease;
+        BridgeDisplay display;
+        synchronized (leaseLock) {
+            currentLease = leaseId;
+            display = headlessDisplay;
+        }
         if (headless) {
             if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_ACTIVITIES_ON_SECONDARY_DISPLAYS)
-                    || (headlessDisplay != null && !headlessDisplay.available())) {
+                    || (display != null && !display.available())) {
                 reasons.put("headless_display_unavailable");
-            } else if (leaseId == null && !BridgePolicy.runnerVisible(this)
+            } else if (currentLease == null && !BridgePolicy.runnerVisible(this)
                     && !BridgePolicy.canLaunchInBackground(this)) {
                 reasons.put("background_launch_unavailable");
             }
@@ -343,13 +383,23 @@ public final class BridgeBrokerService extends Service {
 
     private Bundle status(JSONObject params) throws Exception {
         boolean localArmed = params.optBoolean("local_armed");
-        boolean headless = leaseId == null ? params.optBoolean("headless") : headlessDisplay != null;
+        String currentLease;
+        long currentGen;
+        BridgeDisplay display;
+        synchronized (leaseLock) {
+            currentLease = leaseId;
+            currentGen = leaseGeneration;
+            display = headlessDisplay;
+        }
+        boolean headless = currentLease == null ? params.optBoolean("headless") : display != null;
         JSONArray reasons = unreadyReasons(localArmed, headless);
         boolean ready = reasons.length() == 0;
         JSONArray pendingEvents = new JSONArray();
-        long cursor = leaseId != null && leaseId.equals(params.optString("lease_id")) ?
+        long cursor = currentLease != null && currentLease.equals(params.optString("lease_id")) ?
                 params.optLong("after_event") : 0;
-        for (JSONObject event : events) if (event.optLong("sequence") > cursor) pendingEvents.put(event);
+        synchronized (events) {
+            for (JSONObject event : events) if (event.optLong("sequence") > cursor) pendingEvents.put(event);
+        }
         JSONObject value = new JSONObject()
                 .put("ready", ready)
                 .put("headless", headless)
@@ -358,8 +408,8 @@ public final class BridgeBrokerService extends Service {
                 .put("can_launch_background", BridgePolicy.canLaunchInBackground(this))
                 .put("runner_visible", BridgePolicy.runnerVisible(this))
                 .put("events", pendingEvents);
-        if (leaseId != null) {
-            value.put("lease_id", leaseId).put("lease_generation", leaseGeneration);
+        if (currentLease != null) {
+            value.put("lease_id", currentLease).put("lease_generation", currentGen);
         }
         return GuestBridgeUi.value(value);
     }
@@ -398,16 +448,20 @@ public final class BridgeBrokerService extends Service {
                 return GuestBridgeUi.error("headless_display_unavailable");
             }
         }
-        leaseId = requested;
-        leaseGeneration = generation;
-        leaseDeadline = expires;
+        synchronized (leaseLock) {
+            leaseId = requested;
+            leaseGeneration = generation;
+            leaseDeadline = expires;
+        }
         operations.clear();
         latestAnr = null;
         latestFailureBundle = null;
         lastUiSummary = null;
         logCollector.reset();
         logs.clear();
-        events.clear();
+        synchronized (events) {
+            events.clear();
+        }
         eventSequence = 0;
         logSequence = 0;
         guestGeneration = 0;
@@ -415,7 +469,9 @@ public final class BridgeBrokerService extends Service {
             persistLease();
         } catch (Exception failure) {
             releaseDisplay();
-            leaseId = null;
+            synchronized (leaseLock) {
+                leaseId = null;
+            }
             throw failure;
         }
         log("lease.opened");
@@ -423,11 +479,15 @@ public final class BridgeBrokerService extends Service {
     }
 
     private Bundle renew(JSONObject params) throws Exception {
-        if (!matches(params) || SystemClock.elapsedRealtime() >= leaseDeadline) return GuestBridgeUi.error("lease_lost");
-        long expires = deadline(params);
-        if (headlessDisplay != null) headlessDisplay.keepCpuAwake(expires - SystemClock.elapsedRealtime());
-        leaseDeadline = expires;
-        return accepted();
+        synchronized (leaseLock) {
+            if (!matches(params) || SystemClock.elapsedRealtime() >= leaseDeadline) {
+                return GuestBridgeUi.error("lease_lost");
+            }
+            long expires = deadline(params);
+            if (headlessDisplay != null) headlessDisplay.keepCpuAwake(expires - SystemClock.elapsedRealtime());
+            leaseDeadline = expires;
+            return accepted();
+        }
     }
 
     private static long deadline(JSONObject params) throws Exception {
@@ -449,22 +509,14 @@ public final class BridgeBrokerService extends Service {
     }
 
     private boolean matches(JSONObject params) {
-        return leaseId != null && leaseId.equals(params.optString("lease_id")) &&
-                leaseGeneration == params.optLong("lease_generation", -1);
+        synchronized (leaseLock) {
+            return leaseId != null && leaseId.equals(params.optString("lease_id")) &&
+                    leaseGeneration == params.optLong("lease_generation", -1);
+        }
     }
 
     private static boolean isReadCommand(String command) {
-        return java.util.Arrays.asList("screenshot", "get_logs", "get_failure_bundle", "get_notifications",
-                "get_network_logs", "wait_for", "get_ui_tree", "inspect_guest", "sample_guest_threads",
-                "get_guest_launch_trace", "list_guest_files", "read_guest_file", "get_guest_meminfo",
-                "list_guest_proc", "read_guest_proc", "list_installed_apps",
-                "list_host_apps", "list_snapshots", "memory_list", "memory_dump", "memory_read",
-                "list_hooks", "get_hook_status", "gms_status", "list_test_hooks",
-                "list_scripts", "get_script", "export_script", "get_script_status",
-                "inspect_guest_ui", "inspect_guest_classes", "inspect_guest_libs", "inspect_guest_prefs",
-                "inspect_guest_instances", "inspect_guest_databases",
-                "memory_maps", "memory_scan", "memory_read_bytes", "memory_pointer_chain",
-                "get_native_trace", "get_ssl_logs", "trace_read").contains(command);
+        return BridgePolicy.isReadCommand(command);
     }
 
     private Bundle execute(JSONObject params, ParcelFileDescriptor asset,
@@ -556,7 +608,7 @@ public final class BridgeBrokerService extends Service {
             case "trace_stop":
             case "trace_read":
             case "eval_script":
-                if (!unlocked()) return GuestBridgeUi.error("device_not_ready");
+                if (!uiDisplayAvailable()) return GuestBridgeUi.error("device_not_ready");
                 return guest(command, args, operationDeadline);
             case "gms_status": return gmsStatus(args);
             case "install_gms_apk": return installGmsApk(args, asset);
@@ -565,7 +617,7 @@ public final class BridgeBrokerService extends Service {
             case "get_failure_bundle": return readFailureBundle();
             case "get_notifications": return readNotifications(args);
             case "get_network_logs":
-                if (!unlocked()) return GuestBridgeUi.error("device_not_ready");
+                if (!uiDisplayAvailable()) return GuestBridgeUi.error("device_not_ready");
                 return guest("get_network_logs", args, operationDeadline);
             case "inspect_guest": return inspectGuest(operationDeadline);
             case "sample_guest_threads": return sampleGuestThreads(args, operationDeadline);
@@ -624,7 +676,7 @@ public final class BridgeBrokerService extends Service {
     }
 
     private Bundle guestFiles(String command, JSONObject args, long deadline) throws Exception {
-        if (!unlocked()) return GuestBridgeUi.error("device_not_ready");
+        if (!uiDisplayAvailable()) return GuestBridgeUi.error("device_not_ready");
         if (packageName == null || userId < 0 || !BlackBoxCore.get().isInstalled(packageName, userId)) {
             return GuestBridgeUi.error("virtual_app_not_found");
         }
@@ -682,7 +734,7 @@ public final class BridgeBrokerService extends Service {
     }
 
     private Bundle guestMemInfo(JSONObject args) throws Exception {
-        if (!unlocked()) return GuestBridgeUi.error("device_not_ready");
+        if (!uiDisplayAvailable()) return GuestBridgeUi.error("device_not_ready");
         try {
             String requestedPackage = args.has("package_name") && !args.isNull("package_name")
                     ? args.getString("package_name") : null;
@@ -707,7 +759,7 @@ public final class BridgeBrokerService extends Service {
     }
 
     private Bundle listGuestProc(JSONObject args, long deadline) throws Exception {
-        if (!unlocked()) return GuestBridgeUi.error("device_not_ready");
+        if (!uiDisplayAvailable()) return GuestBridgeUi.error("device_not_ready");
         try {
             Object pathVal = args.opt("path");
             String rawPath = pathVal == null || pathVal == JSONObject.NULL
@@ -741,7 +793,7 @@ public final class BridgeBrokerService extends Service {
     }
 
     private Bundle readGuestProc(JSONObject args, long deadline) throws Exception {
-        if (!unlocked()) return GuestBridgeUi.error("device_not_ready");
+        if (!uiDisplayAvailable()) return GuestBridgeUi.error("device_not_ready");
         try {
             Object pathVal = args.opt("path");
             String rawPath = pathVal instanceof String ? (String) pathVal : null;
@@ -772,7 +824,7 @@ public final class BridgeBrokerService extends Service {
     }
 
     private Bundle guestLaunchTrace(long deadline) throws Exception {
-        if (!unlocked()) return GuestBridgeUi.error("device_not_ready");
+        if (!uiDisplayAvailable()) return GuestBridgeUi.error("device_not_ready");
         if (packageName == null || userId < 0) return GuestBridgeUi.error("virtual_app_not_found");
 
         JSONArray events = new JSONArray();
@@ -812,7 +864,7 @@ public final class BridgeBrokerService extends Service {
     }
 
     private Bundle inspectGuest(long deadline) throws Exception {
-        if (!unlocked()) return GuestBridgeUi.error("device_not_ready");
+        if (!uiDisplayAvailable()) return GuestBridgeUi.error("device_not_ready");
         if (packageName == null || userId < 0 || !BlackBoxCore.get().isInstalled(packageName, userId)) {
             return GuestBridgeUi.error("virtual_app_not_found");
         }
@@ -841,7 +893,7 @@ public final class BridgeBrokerService extends Service {
     }
 
     private Bundle sampleGuestThreads(JSONObject args, long deadline) throws Exception {
-        if (!unlocked()) return GuestBridgeUi.error("device_not_ready");
+        if (!uiDisplayAvailable()) return GuestBridgeUi.error("device_not_ready");
         if (packageName == null || userId < 0) return GuestBridgeUi.error("virtual_app_not_found");
 
         String processName = args.optString("process_name", packageName);
@@ -1755,8 +1807,11 @@ public final class BridgeBrokerService extends Service {
     }
 
     private void releaseDisplay() {
-        BridgeDisplay display = headlessDisplay;
-        headlessDisplay = null;
+        BridgeDisplay display;
+        synchronized (leaseLock) {
+            display = headlessDisplay;
+            headlessDisplay = null;
+        }
         if (display != null) display.close();
     }
 
@@ -1779,7 +1834,9 @@ public final class BridgeBrokerService extends Service {
         testHooks.clear();
         testHookScopeKey = "";
         testHookScope = "";
-        leaseId = null;
+        synchronized (leaseLock) {
+            leaseId = null;
+        }
         packageName = null;
         apkDigest = null;
         clonedFromHost = false;
@@ -2453,10 +2510,12 @@ public final class BridgeBrokerService extends Service {
     private void emit(String type) {
         log(type);
         try {
-            while (events.size() >= 32) events.removeFirst();
-            events.addLast(new JSONObject().put("type", type).put("sequence", ++eventSequence)
-                    .put("lease_id", leaseId).put("lease_generation", leaseGeneration)
-                    .put("guest_generation", guestGeneration));
+            synchronized (events) {
+                while (events.size() >= 32) events.removeFirst();
+                events.addLast(new JSONObject().put("type", type).put("sequence", ++eventSequence)
+                        .put("lease_id", leaseId).put("lease_generation", leaseGeneration)
+                        .put("guest_generation", guestGeneration));
+            }
         } catch (Exception ignored) {}
     }
 

@@ -91,4 +91,8 @@ export class Store {
     return this.get("SELECT * FROM leases WHERE device_id = ? AND status IN ('opening','active','closing')",
       deviceId);
   }
+
+  close() {
+    this.db.close();
+  }
 }

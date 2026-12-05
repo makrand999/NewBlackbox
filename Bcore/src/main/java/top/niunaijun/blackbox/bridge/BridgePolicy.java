@@ -22,7 +22,52 @@ public final class BridgePolicy {
     public static final String EXTRA_PACKAGE_NAME = "package_name";
     public static final String EXTRA_USER_ID = "user_id";
 
+    /**
+     * Canonical list of bridge commands supported by {@link BridgeBrokerService} and
+     * advertised by {@code TransportService} during {@code device.hello}.
+     */
+    public static final String[] SUPPORTED_COMMANDS = {
+            "install_apk", "launch", "stop", "reset_state",
+            "get_ui_tree", "tap", "long_press", "swipe", "type", "set_text", "key", "scroll_to", "wait_for", "run_steps",
+            "screenshot", "get_logs", "get_failure_bundle", "get_notifications", "get_network_logs",
+            "inspect_guest", "sample_guest_threads", "get_guest_launch_trace",
+            "list_guest_files", "read_guest_file", "write_guest_file", "delete_guest_file",
+            "get_guest_meminfo", "list_guest_proc", "read_guest_proc",
+            "create_snapshot", "list_snapshots", "delete_snapshot", "configure_plugins",
+            "list_test_hooks", "set_test_hook", "stop_test_guest", "restart_test_guest",
+            "list_hooks", "get_hook_status", "upsert_hook_rule", "delete_hook_rule",
+            "install_hook_dex", "delete_hook_dex", "clear_hooks",
+            "list_scripts", "get_script", "upsert_script", "set_script_enabled", "update_script_settings",
+            "delete_script", "export_script", "import_script", "get_script_status", "reload_scripts",
+            "inspect_guest_ui", "inspect_guest_classes", "inspect_guest_libs", "inspect_guest_prefs",
+            "inspect_guest_instances", "invoke_guest_method", "inspect_guest_databases",
+            "memory_maps", "memory_scan", "memory_read_bytes", "memory_write_bytes",
+            "memory_pointer_chain", "memory_freeze", "native_patch",
+            "get_native_trace", "get_ssl_logs", "trace_start", "trace_stop", "trace_read", "eval_script",
+            "gms_status", "install_gms_apk", "uninstall_gms",
+            "list_installed_apps", "attach_app", "list_host_apps", "clone_host_app", "send_broadcast",
+            "memory_list", "memory_dump", "memory_read", "memory_write"
+    };
+
+    private static final java.util.Set<String> READ_COMMANDS = new java.util.HashSet<>(java.util.Arrays.asList(
+            "screenshot", "get_logs", "get_failure_bundle", "get_notifications",
+            "get_network_logs", "wait_for", "get_ui_tree", "inspect_guest", "sample_guest_threads",
+            "get_guest_launch_trace", "list_guest_files", "read_guest_file", "get_guest_meminfo",
+            "list_guest_proc", "read_guest_proc", "list_installed_apps",
+            "list_host_apps", "list_snapshots", "memory_list", "memory_dump", "memory_read",
+            "list_hooks", "get_hook_status", "gms_status", "list_test_hooks",
+            "list_scripts", "get_script", "export_script", "get_script_status",
+            "inspect_guest_ui", "inspect_guest_classes", "inspect_guest_libs", "inspect_guest_prefs",
+            "inspect_guest_instances", "inspect_guest_databases",
+            "memory_maps", "memory_scan", "memory_read_bytes", "memory_pointer_chain",
+            "get_native_trace", "get_ssl_logs", "trace_read"
+    ));
+
     private BridgePolicy() {}
+
+    public static boolean isReadCommand(String command) {
+        return READ_COMMANDS.contains(command);
+    }
 
     public static boolean isTestUser(int userId) {
         return userId >= FIRST_USER && userId <= LAST_USER;

@@ -14,7 +14,7 @@ NewBlackbox includes an agent-first runtime APK customization engine and a clean
 | Native & Memory Engine | `ScriptNativeHook` (`ScriptNativeHook.cpp`), `GuestNativeCallbackBridge` | 64 `DobbyHook` function slots (`return_val`, `nop_void`, `call_and_override`, `log`, and synchronous `ACTION_JS_CALLBACK` `onEnter`/`onLeave`), 32 `DobbyInstrument` probes with `_Unwind_Backtrace`, `/proc/self/maps` parser, AOB/typed memory scanner, pointer-chain resolver, 32-slot 25ms memory value freezer, safe R/W, reversible `CodePatch`, and `libssl` tap/unpin. |
 | Imperative JS VM | `GuestMiniScriptVm` | Zero-compile JS + Frida-compatible scripting runtime (`script_js` / `eval_script`) with lexical closures, `try/catch/throw`, `for`/`while`, `JSON`, `Object`, `Math`, and Frida globals (`Java`, `Interceptor`, `Module`, `Memory`, `console`). |
 | User UI | `ScriptManagerActivity`, `ScriptDetailSheet`, `GuestScriptOverlay` | Searchable, app-filterable Script Manager in BlackBox plus an optional draggable `"S"` pill in guest apps with inline `settings_schema` option editors, live Frozen Values HUD (`Unfreeze All`), and Restart App action. |
-| Control Plane | `BridgeBrokerService`, `AdbCommandExecutor`, `control-plane/protocol.mjs`, `control-plane/mcp.mjs` | Exposes script management and live guest inspection commands over ADB and MCP. |
+| Control Plane | `BridgeBrokerService`, `AdbCommandExecutor`, `control-plane/protocol.mjs`, `control-plane/mcp.mjs` | Exposes script management, `start_session`, `get_context`, `upload_dex_artifact` (`dex_artifact_id`), live guest inspection commands, and `blackbox://schemas/*` MCP resources over ADB and MCP. |
 
 ---
 

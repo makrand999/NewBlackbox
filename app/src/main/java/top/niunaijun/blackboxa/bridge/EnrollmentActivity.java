@@ -52,7 +52,7 @@ public final class EnrollmentActivity extends Activity {
         endpoint.setHint("VPS HTTPS address");
         endpoint.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         String savedEndpoint = settings.getString("endpoint", "");
-        endpoint.setText(savedEndpoint.isEmpty() ? Tailnet.VPS_ORIGIN : savedEndpoint);
+        endpoint.setText(savedEndpoint.isEmpty() ? Tailnet.vpsOrigin(this) : savedEndpoint);
         EditText password = new EditText(this);
         password.setHint("Device enrollment password (optional on Tailscale)");
         password.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
@@ -74,12 +74,12 @@ public final class EnrollmentActivity extends Activity {
                     return;
                 }
                 Tailnet tailnet = Tailnet.current(this);
-                if (tailnet != null && isTailnetVpsOrigin(url)) {
+                if (tailnet != null && isTailnetVpsOrigin(this, url)) {
                     start.setEnabled(false);
                     info.setText("Auto-enrolling over Tailscale…");
                     new Thread(() -> {
                         try {
-                            String deviceId = enrollTailnet(url, tailnet);
+                            String deviceId = enrollTailnet(this, url, tailnet);
                             runOnUiThread(() -> {
                                 if (isFinishing() || isDestroyed()) return;
                                 saveAndStart(settings, url, deviceId);
@@ -162,7 +162,11 @@ public final class EnrollmentActivity extends Activity {
     }
 
     static boolean isTailnetVpsOrigin(HttpUrl url) {
-        HttpUrl vps = validEndpoint(Tailnet.VPS_ORIGIN);
+        return isTailnetVpsOrigin(null, url);
+    }
+
+    static boolean isTailnetVpsOrigin(android.content.Context context, HttpUrl url) {
+        HttpUrl vps = validEndpoint(Tailnet.vpsOrigin(context));
         return url != null && vps != null && url.host().equalsIgnoreCase(vps.host());
     }
 
@@ -175,7 +179,11 @@ public final class EnrollmentActivity extends Activity {
     }
 
     static String enrollTailnet(HttpUrl origin, Tailnet tailnet) throws Exception {
-        InetAddress address = InetAddress.getByName(Tailnet.VPS_ADDRESS);
+        return enrollTailnet(null, origin, tailnet);
+    }
+
+    static String enrollTailnet(android.content.Context context, HttpUrl origin, Tailnet tailnet) throws Exception {
+        InetAddress address = InetAddress.getByName(Tailnet.vpsAddress(context));
         OkHttpClient client = ENROLLMENT_CLIENT.newBuilder()
                 .proxy(java.net.Proxy.NO_PROXY)
                 .socketFactory(tailnet.network.getSocketFactory())
